@@ -96,6 +96,18 @@ static kern_return_t authenticate(uint32_t selector, int pin)
     return call(selector, inputs, 3, NULL, 0, NULL, NULL, NULL);
 }
 
+static void wait_for_authentication(int pin)
+{
+    uint64_t deadline = milliseconds(NULL) + 30000;
+    for (;;) {
+        kern_return_t result = authenticate(9, pin);
+        if (!result) return;
+        CHECK(result == kIOReturnNotReady || result == kIOReturnBusy);
+        CHECK(milliseconds(NULL) < deadline);
+        usleep(100000);
+    }
+}
+
 static void wrong_mixed(const char *program, struct tj_store *store, uint64_t generation,
                         unsigned limit, uint8_t blob[136])
 {
@@ -110,6 +122,40 @@ static void wrong_mixed(const char *program, struct tj_store *store, uint64_t ge
     }
 }
 
+enum { commit_fault_pin = 4 }; /* Public fixture credential index. */
+
+static void verify_commit_recovery(const char *program, int directory, struct tj_store *store,
+                                   unsigned generation, int current_pin,
+                                   uint8_t bag[136], uint8_t saved[136], uint8_t wrapped[48])
+{
+    const int replacement_pin = commit_fault_pin;
+    struct item_keys keys = {0};
+    uint64_t zero = 0;
+    snapshot(store, generation, 0, bag);
+    CHECK(!fileio(directory, "restart-envelope", saved, 136, 0) && !memcmp(bag, saved, 136));
+    CHECK(!fileio(directory, "restart-wrapped-key", wrapped, 48, 0));
+    wait_for_authentication(current_pin);
+    check_protected(&keys, bag, current_pin, wrapped);
+
+    /* This deliberately advances only the synthetic fixture by one generation. */
+    fault(directory, "crash-after-commit", 1);
+    unsigned interrupted = request_change(program, current_pin, replacement_pin);
+    fault(directory, "crash-after-commit", 0);
+    CHECK(interrupted != 0);
+    snapshot(store, generation + 1, 0, saved);
+    CHECK(memcmp(bag, saved, 136));
+
+    /* The only wakeup is launchd restarting after the nonzero exit. */
+    wait_for_authentication(replacement_pin);
+    expect_active(saved);
+    check_protected(&keys, saved, replacement_pin, wrapped);
+    CHECK(!call(8, &zero, 1, NULL, 0, NULL, NULL, NULL));
+    CHECK(authenticate(9, current_pin) == kIOReturnNotPermitted);
+    CHECK(!authenticate(0xc, replacement_pin));
+    snapshot(store, generation + 1, 0, bag);
+    CHECK(!memcmp(bag, saved, 136));
+}
+
 /* A delayed XPC response must not turn an expired window into a policy failure. */
 static void check_wait_window(uint64_t started, unsigned failures)
 {
@@ -122,8 +168,13 @@ static void check_wait_window(uint64_t started, unsigned failures)
     CHECK(elapsed < window);
 }
 
-static int persistent(const char *program, int mode, int resume, int rearm)
+static int persistent(const char *program, int mode, const char *scenario)
 {
+    bool resume = !strcmp(scenario, "--resume");
+    bool rearm = !strcmp(scenario, "--rearm");
+    bool faults = !strcmp(scenario, "--faults");
+    bool commit_fault = !strcmp(scenario, "--commit-fault");
+    bool committed_restart = !strcmp(scenario, "--committed-restart");
     CHECK(!mount_fixture_volume(mode));
     int directory = open(UMI_SYSTEM_FIXTURE_ROOT, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     CHECK(directory >= 0);
@@ -179,6 +230,77 @@ static int persistent(const char *program, int mode, int resume, int rearm)
               test_config[1] == test_config[0] - 2 && test_config[2] == test_config[1] + 1);
         unsigned generation = test_config[0];
         int old_pin = test_config[1], new_pin = test_config[2];
+        if (committed_restart) {
+            /* native-136 kept the pre-change reference files on the fixture. */
+            ++generation;
+            snapshot(&store, generation, 0, bag);
+            CHECK(!fileio(directory, "restart-envelope", saved, sizeof(saved), 0) &&
+                  memcmp(bag, saved, sizeof(bag)) != 0);
+            CHECK(!fileio(directory, "restart-wrapped-key", wrapped, sizeof(wrapped), 0));
+            wait_for_authentication(commit_fault_pin);
+            expect_active(bag);
+            check_protected(&keys, bag, commit_fault_pin, wrapped);
+            CHECK(!call(8, &zero, 1, NULL, 0, NULL, NULL, NULL));
+            CHECK(authenticate(9, new_pin) == kIOReturnNotPermitted);
+            snapshot(&store, generation, 1, saved);
+            CHECK(!authenticate(0xc, commit_fault_pin));
+            uint64_t sequence = snapshot(&store, generation, 0, saved);
+            CHECK(!memcmp(bag, saved, sizeof(bag)));
+            CHECK(request_change(program, commit_fault_pin, -1) != 0);
+            CHECK(snapshot(&store, generation, 0, saved) == sequence &&
+                  !memcmp(bag, saved, sizeof(bag)));
+            expect_active(saved);
+            check_protected(&keys, saved, commit_fault_pin, wrapped);
+            goto finish_persistent;
+        }
+        if (commit_fault) {
+            verify_commit_recovery(program, directory, &store, generation, new_pin, bag, saved, wrapped);
+            goto finish_persistent;
+        }
+        if (faults) {
+            uint64_t sequence = snapshot(&store, generation, 0, bag);
+            CHECK(!fileio(directory, "restart-envelope", saved, sizeof(saved), 0) &&
+                  !memcmp(bag, saved, sizeof(bag)));
+            CHECK(!fileio(directory, "restart-wrapped-key", wrapped, sizeof(wrapped), 0));
+
+            /* A rejected removal must not alter the durable bag or reserve
+             * the change gate indefinitely. The request also starts keybagd. */
+            CHECK(request_change(program, new_pin, -1) != 0);
+            CHECK(snapshot(&store, generation, 0, saved) == sequence &&
+                  !memcmp(bag, saved, sizeof(bag)));
+            expect_active(bag);
+            CHECK(!authenticate(9, new_pin));
+            check_protected(&keys, bag, new_pin, wrapped);
+            puts("UMI shared retry faults: removal refused without changing bag or blocking authentication PASS");
+
+            fault(directory, "fail-change-save", 1);
+            unsigned failed_save = request_change(program, new_pin, old_pin);
+            fault(directory, "fail-change-save", 0);
+            CHECK(failed_save != 0);
+            snapshot(&store, generation, 0, saved);
+            CHECK(!memcmp(bag, saved, sizeof(bag)));
+            expect_active(bag);
+            CHECK(!call(8, &zero, 1, NULL, 0, NULL, NULL, NULL));
+            wait_for_authentication(new_pin);
+            CHECK(authenticate(9, old_pin) == kIOReturnNotPermitted);
+            CHECK(!authenticate(9, new_pin));
+            check_protected(&keys, bag, new_pin, wrapped);
+            puts("UMI shared retry faults: failed change save retained original password and protected item PASS");
+
+            fault(directory, "retry-crash-debit", 1);
+            unsigned crashed = request_change(program, new_pin, old_pin);
+            fault(directory, "retry-crash-debit", 0);
+            CHECK(crashed != 0);
+            snapshot(&store, generation, 1, saved);
+            CHECK(!memcmp(bag, saved, sizeof(bag)));
+            /* No XPC request to wake the daemon: lock-screen authentication
+             * must recover through launchd's failure restart policy. */
+            wait_for_authentication(new_pin);
+            snapshot(&store, generation, 0, saved);
+            CHECK(!memcmp(bag, saved, sizeof(bag)));
+            check_protected(&keys, bag, new_pin, wrapped);
+            goto finish_persistent;
+        }
         if (rearm) {
             /* Preserve the qualified bag even if a previous diagnostic left
              * a bounded failure count. Clear it only by real authentication. */
@@ -234,6 +356,7 @@ static int persistent(const char *program, int mode, int resume, int rearm)
         snapshot(&store, generation, 0, bag);
         puts("UMI shared retry: restored bag and wait after stock reboot; correct unlock and original protected key PASS");
     }
+finish_persistent:
     CHECK(!fsync(journal) && !fsync(directory));
     tj_close(&store);
     close(journal);
@@ -242,7 +365,14 @@ static int persistent(const char *program, int mode, int resume, int rearm)
     wipe(bag, sizeof(bag));
     wipe(saved, sizeof(saved));
     wipe(wrapped, sizeof(wrapped));
-    puts(mode == 1 || resume ? "SHARED RETRY CREATE ALL PASS" : "SHARED RETRY RESTART ALL PASS");
+    if (committed_restart)
+        puts("SHARED RETRY COMMITTED RESTART ALL PASS");
+    else if (commit_fault)
+        puts("SHARED RETRY COMMIT FAULT ALL PASS");
+    else if (faults)
+        puts("SHARED RETRY FAULTS ALL PASS");
+    else
+        puts(mode == 1 || resume ? "SHARED RETRY CREATE ALL PASS" : "SHARED RETRY RESTART ALL PASS");
     return 0;
 }
 
@@ -256,10 +386,12 @@ int main(int argc, char **argv)
         return native_request_pair(atoi(argv[2]), atoi(argv[3]));
     }
     int retry_mode = umi_system_fixture_retry_mode();
-    int resume = argc == 2 && !strcmp(argv[1], "--resume");
-    int rearm = argc == 2 && !strcmp(argv[1], "--rearm");
-    CHECK(argc == 1 || ((resume || rearm) && retry_mode == 2));
-    if (retry_mode) return persistent(argv[0], retry_mode, resume, rearm);
+    const char *scenario = argc == 2 ? argv[1] : "";
+    CHECK(argc == 1 || (argc == 2 && retry_mode == 2 &&
+          (!strcmp(scenario, "--resume") || !strcmp(scenario, "--rearm") ||
+           !strcmp(scenario, "--faults") || !strcmp(scenario, "--commit-fault") ||
+           !strcmp(scenario, "--committed-restart"))));
+    if (retry_mode) return persistent(argv[0], retry_mode, scenario);
     CHECK(umi_system_fixture_allowed());
     CHECK(!mkdir(UMI_SYSTEM_FIXTURE_ROOT, 0700));
     int directory = open(UMI_SYSTEM_FIXTURE_ROOT, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);

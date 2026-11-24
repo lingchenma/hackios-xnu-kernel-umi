@@ -107,16 +107,13 @@ with the established user environment. Live password-service integration,
 keychain migration, remaining protection classes and user-volume encryption
 remain open. See the [encryption progress and plan](devices/xiaomi-mi-10/ENCRYPTION-PLAN.md).
 
-Four acceptance stages remain for reliable daily passcode use: shared retry and
-save-failure coverage; integration with the existing user environment; complete
-password lifecycle and recovery; then combined regression and daily-build rollout.
-Actual user-data encryption requires three further stages: protection classes and
-keychain migration, encrypted UFS startup/recovery, and final volume initialization
-with acceptance tests. These are work packages, not an estimate of edits or time.
-The current host suite now tests the actual retry-gate header under ASan/UBSan;
-subsequent native-127/128 isolated device runs passed change/readiness exclusion,
-shared failure counts, reboot backoff and recovery with the correct password.
-The daily password service has not been replaced. See the [stage checklist](devices/xiaomi-mi-10/README.md#锁屏密码进度与剩余步骤2026-11-22).
+As of 2026-11-24, tests on the phone's isolated volume cover both sides of a
+passcode change. A failed save preserves the original passcode. If the service
+exits after the new record is committed but before it replies, the new passcode
+works after service restart. A subsequent device reboot confirmed that the new
+passcode still works, the old one is rejected, and the original test item remains readable. The fixture still rejects passcode removal. Four acceptance
+stages remain for daily use. The paired USB session works; iOS blocks Developer Mode because the device reports that it is unactivated.
+[Current results and acceptance criteria](devices/xiaomi-mi-10/README.md#锁屏密码进度与剩余步骤)
 
 ### Storage validation
 

@@ -23,6 +23,12 @@ repeat.add_argument('--resume-shared-retry', action='store_true',
                help='Resume the synthetic journal from native-118')
 repeat.add_argument('--rearm-shared-retry', action='store_true',
                help='Re-arm a completed synthetic journal without replacing its bag or protected item')
+repeat.add_argument('--fault-shared-retry', action='store_true',
+               help='Check removal refusal, failed save and daemon-exit recovery on the existing fixture')
+repeat.add_argument('--commit-fault-shared-retry', action='store_true',
+               help='Advance the synthetic fixture once and verify recovery from a committed change with no reply')
+repeat.add_argument('--verify-committed-restart', action='store_true',
+               help='Reopen the committed synthetic generation after reboot and check removal refusal')
 p.add_argument('--gate-probe', action='store_true',
                help='Check ready/change exclusion through the real kernel in the isolated daemon')
 p.add_argument('--ui-diagnostics', action='store_true',
@@ -43,6 +49,11 @@ assert job['ProgramArguments'][0] == '/redwood/bin/keybagd'
 assert set(job['MachServices']) == {'com.apple.mobile.keybagd.xpc', 'com.apple.mobile.keybagd.mach'}
 job['ProgramArguments'] = ['/redwood/bin/keybagd', '-t', '240']
 job['ThrottleInterval'] = 1
+if a.fault_shared_retry or a.commit_fault_shared_retry or a.verify_committed_restart:
+    # The kernel authentication path cannot demand-launch an XPC daemon.
+    # Retry failures exit nonzero; restart and reload the committed journal.
+    # Startup before the fixture mount must continue to fail closed.
+    job['KeepAlive'] = {'SuccessfulExit': False}
 job['EnvironmentVariables'].update(UMI_TXN_ROOT='/var/tmp/k06', UMI_TXN_ROLE='daemon', UMI_TXN_RETRY='1')
 job['EnvironmentVariables']['__OSINSTALL_ENVIRONMENT'] = '1'
 if a.gate_probe:
@@ -94,7 +105,10 @@ shutil.copy2(a.binaries / 'system-service-test', h / 'bin/umi-system-service-tes
 (h / test_job).write_bytes(plistlib.dumps({
     'Label': 'com.hakios.umi-system-service-fixture', 'RunAtLoad': True,
     'ProgramArguments': ['/redwood/bin/umi-system-service-test'] +
-    (['--resume'] if a.resume_shared_retry else ['--rearm'] if a.rearm_shared_retry else []),
+    (['--resume'] if a.resume_shared_retry else ['--rearm'] if a.rearm_shared_retry
+     else ['--faults'] if a.fault_shared_retry
+     else ['--commit-fault'] if a.commit_fault_shared_retry
+     else ['--committed-restart'] if a.verify_committed_restart else []),
     'StandardOutPath': '/dev/console', 'StandardErrorPath': '/dev/console',
 }))
 if a.retry_volume:

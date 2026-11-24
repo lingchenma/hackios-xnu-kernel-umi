@@ -1,0 +1,66 @@
+{
+  "date": "2026-11-22",
+  "session": "native-132",
+  "scope": "independent synthetic persistent fixture only",
+  "fix": "launchd restarts nonzero exits in explicitly selected fault fixture; authentication recovery requires no new XPC change request",
+  "source_sha256": {
+    "system-service-test.c": "255fdb37463c0980db481b18ea048f7476b8b051aa06bdef2093e4febc9ce474",
+    "adapter.c": "4141d40c779f67a6e681740f99fb3a9d30c2fc7e83a6885d476596156f50993d",
+    "prepare-system-fixture.py": "4c438e6695beda302534b5e68d58484a8a1dba18ca4f6846aaeb28314c695459",
+    "UmiAksSharedRetry.h": "3c29370bbf888b45102c559a3e62fbc61e780d6b44764fa9353955f42d7e8b99",
+    "UmiAksRetryProtocol.h": "99e700eb24186a6ee66b3946bfb0358714d0d793663ac2b08e3012e497c9a278"
+  },
+  "boot_sha256": "0c88e00e04552d9bf409ada4f938fbfdb0e0cba6875c25bb2af52f9cd35dadd1",
+  "kernel_sha256": "cac82ea6269f0b4dbf8884d09abc5e2b2472db6f9562b8ba23a8d3e562fef3d3",
+  "log_sha256": "5269389d2e574bffddd496140211447c241f6845d1c08a6feeb3b844a61b7a0e",
+  "checks": [
+    "removal refusal preserves committed bag and authentication",
+    "failed save preserves original password and protected item",
+    "post-debit daemon exit preserves failure count; automatic restart restores authentication"
+  ],
+  "flush_errno": 0,
+  "excluded_session": "native-131: recovery missing after failed save; direct authentication not ready",
+  "limitations": [
+    "password removal remains unsupported",
+    "normal user password service not replaced",
+    "not a physical power-loss test"
+  ],
+  "stock_android_return_confirmed": true,
+  "post_commit_recovery": {
+    "date": "2026-11-22",
+    "session": "native-136",
+    "scope": "independent synthetic persistent fixture only",
+    "boot_sha256": "6e3f7ea26070557e9cecea0d44ac5f09225da66d64aa76846be3bde4740b7d29",
+    "retained_log_sha256": "b551da4aeba82205bb0795fef7a0d326761d678702af4e3c8cc4cb242dee1c96",
+    "generation_before": 3,
+    "generation_after": 4,
+    "checks": [
+      "daemon exited after durable change and before install or reply",
+      "automatic restart loaded the committed record; new passcode accepted and original protected item readable",
+      "after relock old passcode rejected, new passcode accepted, no second generation change"
+    ],
+    "flush_errno": 0,
+    "stock_android_return_confirmed": true,
+    "next_boot_readback": "passed in native-138"
+  },
+  "post_commit_restart": {
+    "date": "2026-11-24",
+    "session": "native-138",
+    "predecessor": "native-136",
+    "scope": "independent synthetic persistent fixture only",
+    "boot_sha256": "a1da06adc737b1c722caf6f87e805f45114c1bd3283325dda0a9912a866e22ba",
+    "retained_log_sha256": "ca395d9c2039e13ee1573b12a36562a2686b7e7b1a4c13d59ef3ca7d1df465e5",
+    "source_sha256": {
+      "system-service-test.c": "0a583b9923c7604c9990cf7e11eb30bf6a08952f15f5d9e1ac8db3216c2b3620",
+      "prepare-system-fixture.py": "dcc57c70e17169152ee9ed68b2d82485307ccb745fc96077d80564c1d679ce73"
+    },
+    "generation": 4,
+    "checks": [
+      "reloaded committed generation on a later device boot; new passcode unlocked and original wrapped item readable",
+      "relocked and rejected the previous passcode; correct passcode cleared the failure count",
+      "passcode removal request refused; committed journal sequence, bag and protected item preserved"
+    ],
+    "flush_errno": 0,
+    "stock_android_return_confirmed": true
+  }
+}

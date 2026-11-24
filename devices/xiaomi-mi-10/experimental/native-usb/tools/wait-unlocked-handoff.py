@@ -27,10 +27,16 @@ def authenticated(console):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('serial', help='Fastboot serial of the selected UMI')
+    parser.add_argument('--boot-start-monotonic', required=True, type=float,
+                        help='Host time.monotonic() recorded immediately before oem darwin-usb-delay')
     parser.add_argument('--timeout', default=60, type=int, help='Maximum wait in seconds')
     args = parser.parse_args()
     if not 1 <= args.timeout <= 85:
         parser.error('Timeout must be within the temporary image handoff window (1–85 seconds)')
+    now = time.monotonic()
+    if not 0 <= now - args.boot_start_monotonic < 85:
+        raise SystemExit('Boot handoff window expired or invalid; keep loader USB ownership')
+    deadline = min(now + args.timeout, args.boot_start_monotonic + 85)
 
     def command(*arguments):
         return subprocess.run(['fastboot', '-s', args.serial, *arguments], check=True,
@@ -42,7 +48,6 @@ def main():
             raise SystemExit('The selected device is not running the temporary loader')
         with tempfile.TemporaryDirectory(prefix='umi-usb-handoff-') as directory:
             capture = Path(directory) / 'console.log'
-            deadline = time.monotonic() + args.timeout
             while time.monotonic() < deadline:
                 status = command('getvar', 'result')
                 if not re.search(r'^result: menu-ios-running\b', status, re.MULTILINE):
@@ -51,6 +56,8 @@ def main():
                 command('oem', 'log')
                 command('get_staged', str(capture))
                 if authenticated(capture.read_text(errors='replace')):
+                    if time.monotonic() >= deadline:
+                        raise SystemExit('Boot handoff window expired while collecting logs; keep loader USB ownership')
                     command('oem', 'pair-usb')
                     print('USB handoff requested after native unlock')
                     return

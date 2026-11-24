@@ -25,26 +25,33 @@ def fingerprint(root):
 before = fingerprint(a.base)
 assert ui_jobs <= before.keys(), 'Use the complete interactive input fixture'
 with tempfile.TemporaryDirectory(prefix='umi-fixture-pack-') as directory:
-    for interactive, rearm in ((False, False), (True, False), (False, True)):
-        output = Path(directory) / ('rearm' if rearm else 'ui' if interactive else 'backend')
+    cases = (
+        ('backend', [], []),
+        ('ui', ['--ui-diagnostics'], []),
+        ('rearm', ['--rearm-shared-retry', '--gate-probe'], ['--rearm']),
+        ('faults', ['--fault-shared-retry', '--gate-probe'], ['--faults']),
+        ('commit-fault', ['--commit-fault-shared-retry', '--gate-probe'], ['--commit-fault']),
+        ('committed-restart', ['--verify-committed-restart'], ['--committed-restart']),
+    )
+    for case, pack_arguments, probe_arguments in cases:
+        output = Path(directory) / case
+        interactive = case == 'ui'
         command = ['python3', str(source / 'prepare-system-fixture.py')]
         for name in ('base', 'daemon', 'binaries', 'entitlements'):
             command += ['--' + name, str(getattr(a, name))]
         command += ['--output', str(output)]
-        if interactive:
-            command.append('--ui-diagnostics')
-        if rearm:
-            command += ['--rearm-shared-retry', '--gate-probe']
-        subprocess.run(command, check=True)
+        subprocess.run(command + pack_arguments, check=True)
         manifest = {line.split('\t')[-1] for line in Path(str(output)+'.manifest').read_text().splitlines()}
         for name in ui_jobs:
             assert (output / name).exists() == interactive, name
             assert (name in manifest) == interactive, name
         job = plistlib.loads((output / 'LaunchDaemons/com.hakios.umi-system-service-fixture.plist').read_bytes())
-        assert job['ProgramArguments'] == ['/redwood/bin/umi-system-service-test'] + (['--rearm'] if rearm else [])
+        assert job['ProgramArguments'] == ['/redwood/bin/umi-system-service-test'] + probe_arguments
         service = plistlib.loads((output / 'LaunchDaemons/com.apple.mobile.keybagd.plist').read_bytes())
         assert 'com.apple.mobile.keybagd.xpc' in service['MachServices']
-        assert service['EnvironmentVariables'].get('UMI_TXN_GATE_PROBE') == ('1' if rearm else None)
+        if case in ('faults', 'commit-fault', 'committed-restart'):
+            assert service['KeepAlive'] == {'SuccessfulExit': False}
+        assert service['EnvironmentVariables'].get('UMI_TXN_GATE_PROBE') == ('1' if '--gate-probe' in pack_arguments else None)
         after = fingerprint(output)
         for name, digest in before.items():
             if name.startswith('lib/') and name in after and name != 'lib/umi-native-txn.dylib':

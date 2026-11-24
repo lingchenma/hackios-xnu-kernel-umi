@@ -34,9 +34,43 @@ underlying trigger before first unlock remains unconfirmed.
 For the temporary passcode build with the observer enabled, start
 `oem darwin-usb-delay` as usual, then use
 [`wait-unlocked-handoff.py`](experimental/native-usb/tools/wait-unlocked-handoff.py)
-with the selected device's Fastboot serial. The helper checks the current
-console before requesting handoff. The
-[`existing-pair`](experimental/native-usb/host/existing-pair.c) host tool takes
+with the selected device's Fastboot serial and `--boot-start-monotonic` set to
+`time.monotonic()` recorded immediately before sending `oem darwin-usb-delay`.
+The helper checks the current console and the original boot's remaining window
+before requesting handoff. Starting the helper later must not reset that window.
+
+### Developer Mode
+
+On 2026-11-22 the user reported that Settings showed no Developer Mode switch.
+In `native-130`, the host requested USB handoff several minutes after boot and
+lost connectivity. The native worker in that image polls for about 90 seconds.
+The loader can release USB even after the worker has stopped waiting. In
+`native-133/134/135`, the host observed no authenticated unlock within the
+window and did not request handoff. None of these runs confirmed Developer Mode.
+
+A temporary candidate extends the worker's nominal wait from 90 to 300 seconds.
+On 2026-11-24 host readback matched the working image's loader, boot arguments,
+ramdisk, and all non-kernel payload entries including the helper filesystem.
+The native USB components matched the baseline prelink manifest.
+
+In `native-137` on 2026-11-24, the phone reported an authenticated unlock,
+the host requested handoff at 61.5 seconds, and usbmux registered the device
+at 63.5 seconds. The original pairing opened an SSL session. The device returned
+Developer Mode off. A 12-second native syslog capture recorded 122,880 bytes.
+
+The host reported `Invalid service` when requesting the settings switch.
+During a second request, the phone's own `lockdownd` logged `ServiceProhibited`
+and explicitly identified the unactivated state as the reason. Xcode also
+listed the USB device as unavailable because it was unactivated. This run
+establishes USB connectivity and the reason that the reveal request failed.
+It exercised the first 62 seconds of the extended window.
+
+If iOS later reports a valid activation, repeat the paired status check and
+request the switch. Enable it in Settings → Privacy & Security, restart into
+the same iOS environment, confirm on the phone, and read back the enabled state.
+[Apple's Developer Mode instructions](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device)
+
+The [`existing-pair`](experimental/native-usb/host/existing-pair.c) host tool takes
 the device's native USB identifier from usbmux. Use `info 0` for metadata or
 a new output file and a duration in seconds for syslog. The tool uses
 `StartSession` with the existing record and has no pairing creation path.
