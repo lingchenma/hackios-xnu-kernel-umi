@@ -32,6 +32,16 @@ The previous UMI kernel and userland history is retained by the integration merg
 
 [锁屏历史](LOCKSCREEN-PASSCODE.md) · [后台测试及排除的轮次](experimental/native-keybag-transaction/README.md)
 
+## 第九版蓝牙搜索实机记录
+
+2026-11-25，用户确认第九版可以在「设置 → 蓝牙」搜到设备。手机在 22:18:37 和 22:18:42 两次记录 `Discovered device`。期间 Mac 开着蓝牙设置，主机报告可被发现。日志没有确认列表中的设备身份。设置的 BLE 会话仍报告交付 0 条广播，该计数无法单独判断列表是否可用。
+
+第六版曾请求系统重建蓝牙缓存目录，被容器管理器拒绝（代码 55）。第九版移除了这个请求，并在原生解锁后以蓝牙服务身份只读检查目录。实测服务 UID/GID 为 501/501，共享目录和蓝牙容器均可进入，但容器内的 `Library` 属主和属组均为 −2，模式为 000，进入时返回 `EACCES`。服务明确记录会因此忽略部分未配对设备。这解释了缓存打不开的原因。此次发现设备时权限依然如此，尚不能确定之前列表为空的唯一原因。
+
+关蓝牙仍有故障。22:18:50，设置关闭蓝牙，PID 25 开始退出协议栈，下一秒因 `SIGSEGV` 终止。22:18:52，开启蓝牙的请求由新进程 PID 188 处理。系统报告服务尝试生成 309 崩溃报告，其写入服务没有连接成功；通过已有 USB 配对归集后未得到可用于确定故障函数的报告。配对、音频及开关稳定性仍待验证。
+
+第九版相对于手机原先的第八版仅更新蓝牙兼容库并加入原装按需 ReportCrash 作业，辅助卷 647 个条目全部读回一致。内核逐字节相同，功能启动参数相同。主机测试覆盖缺失目录、拒绝访问、符号链接和已有数据保护。
+
 ## Source isolation
 
 All UMI implementations live here. Shared upstream sources in `drivers/`, `xnu/files/`,

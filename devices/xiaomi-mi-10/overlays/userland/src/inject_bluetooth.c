@@ -17,6 +17,7 @@
 #include <signal.h>
 #include <sys/ucontext.h>
 
+extern void umi_bluetooth_check_cache_after_unlock(void);
 static uintptr_t daemon_base;
 /* Async-signal-safe fault location: no unwinder, allocator, or device data. */
 static void report_fault(int signal_number,siginfo_t *info,void *opaque)
@@ -95,6 +96,7 @@ __attribute__((constructor)) static void initialize(void)
         commands+=command->cmdsize;
     }
     if(!image_matches) { fprintf(stderr,"UMI Bluetooth: unsupported daemon UUID; optional init unchanged\n"); return; }
+    umi_bluetooth_check_cache_after_unlock();
     uintptr_t base=(uintptr_t)header;
     daemon_base=base;
     struct sigaction fault_action={0};

@@ -124,7 +124,12 @@ IOS_JOBS=${JOBS-"
 # WIFID=0 leaves it out.
 [ "${WIFID-1}" != 0 ] && IOS_JOBS="$IOS_JOBS com.apple.wifid"
 # UMI's optional QCA6390 H4 endpoint is enabled in XNU with umi_bt=1.
-[ "${BLUETOOTH-0}" != 1 ] || IOS_JOBS="$IOS_JOBS com.apple.bluetoothd com.apple.BlueTool"
+if [ "${BLUETOOTH-0}" = 1 ]; then
+	IOS_JOBS="$IOS_JOBS com.apple.bluetoothd com.apple.BlueTool"
+	if [ "${BLUETOOTH_CRASH_REPORTS-0}" = 1 ]; then
+		IOS_JOBS="$IOS_JOBS com.apple.ReportCrash"
+	fi
+fi
 # AudioSession and CoreHaptics need mediaserverd; its AVAudioSession setup waits for NanoRegistry's
 # paired-device Mach service. Keep both jobs in every image so the server and its clients can start.
 IOS_JOBS="$IOS_JOBS com.apple.mediaserverd com.apple.nanoregistryd"
@@ -223,7 +228,10 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		fi
 		if [ "${BLUETOOTH-0}" = 1 ]; then
 			$DYN -fblocks -framework CoreFoundation -framework IOKit -o obj/umi_bluetool src/umi_bluetool.c
-			$DYN -dynamiclib -install_name /redwood/lib/libhakios.bluetooth.dylib -framework CoreFoundation -framework IOKit -o obj/libhakios.bluetooth.dylib src/inject_bluetooth.c
+			$DYN -target arm64-apple-ios16.5 -dynamiclib -fobjc-arc -install_name /redwood/lib/libhakios.bluetooth.dylib \
+				-F"${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk/System/Library/PrivateFrameworks" \
+				-framework CoreFoundation -framework Foundation -framework IOKit -weak_framework MobileContainerManager -weak_framework MobileKeyBag \
+				-o obj/libhakios.bluetooth.dylib src/inject_bluetooth.c src/umi_bluetooth_cache.m
 		fi
 		$DYN -framework CoreFoundation -o obj/svc_test src/svc_test.c
 		$DYN -Wno-four-char-constants -framework CoreFoundation -framework IOSurface -o obj/surf_test src/surf_test.c
