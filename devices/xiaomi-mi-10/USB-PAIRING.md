@@ -70,6 +70,71 @@ request the switch. Enable it in Settings → Privacy & Security, restart into
 the same iOS environment, confirm on the phone, and read back the enabled state.
 [Apple's Developer Mode instructions](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device)
 
+### Activation on the Xiaomi Mi 10
+
+On 2026-11-24, Android identified the connected phone as Xiaomi, device
+`umi`, board platform `kona`. The iPhone model string in the paired session
+comes from the iOS port. Apple's published activation procedure covers iPhone
+and cellular iPad. There is no documented Apple activation route for this
+Snapdragon device. [Apple's activation support article](https://support.apple.com/zh-cn/109326)
+
+| Evidence | Observation |
+|---|---|
+| Helper filesystem extracted from the exact `native-137` boot image | Its launch jobs include `lockdownd` and MobileFileIntegrity. The `mobileactivationd` launch job is absent. The device log explicitly says the unactivated state prohibits the Developer Mode service. |
+| Archived `native-9` device run with the MobileActivation job present | launchd started the daemon on demand and recorded 25 distinct processes exiting with `SIGTRAP`. The log identifies the exit signal but contains no diagnostic from the daemon establishing the cause. |
+| Offline `native-139` with the stock iOS 16.5 launch job restored in an isolated helper | launchd started the stock executable as `mobile`. The daemon logged `Failed to bump UIK` and `Failed to commit UIK`, both returning `0xe00002c7` (`kIOReturnUnsupported`). |
+
+`native-139` used a read-only system volume and RAM for user data. The
+diagnostic helper requested launch at boot and sent daemon messages to the
+console. The loader retained USB and the test ran offline. The host observed
+one daemon start and no recorded daemon trap before requesting an orderly stop
+76 seconds into the boot. A second boot of the same image, `native-140`, reproduced
+both UIK errors; its early log has SHA-256
+`768264dc784e442722f00a26f8c0fada16195da01085e2d153a20a121e90eb80`.
+Both runs returned to stock Android. The cause of the earlier on-demand crashes
+remains open. No activation request went to Apple.
+
+#### Status query using the saved pairing
+
+On 2026-11-24, `native-141` restored the same stock daemon job used in
+`native-140` to a **test copy** of the interactive helper. The test used the
+`native-137` kernel, loader and boot arguments, with the usual user volume.
+The temporary helper omitted Wi-Fi and cellular jobs for the offline test.
+
+| Run | Result |
+|---|---|
+| `native-141`, existing user data | After the user unlocked, the Mac opened an SSL session with the saved pair record. Two independent MobileActivation state queries each exceeded the 14-second observation limit. The device logged two service starts and six distinct daemon processes exiting with `SIGTRAP`. No query returned an activation state. During the check the Mac received 950,272 bytes of native syslog. The stored pair record matched its original bytes. |
+| `native-142`, RAM user directory | The passcode initializer detected that its expected data was missing and requested a normal restart. The session ended before it could establish an activation result. |
+| `native-143`, headless RAM user directory | The same kernel binary and MobileActivation job as in 141 ran with a read-only system disk. The helper omitted the interactive jobs and persistent-passcode initializer. The daemon reached both UIK calls and reported `0xe00002c7` for each. The host stopped the test after those messages. |
+
+All three sessions returned to stock Android. The RAM test also differed in
+startup jobs, storage configuration and USB ownership, so it cannot attribute
+the crash to a particular file on the user volume. The retained logs identify
+the exit signal but supply no daemon assertion or termination reason explaining
+it. The interactive candidate with the restored job remains experimental.
+
+#### Stock crash report from the existing user environment
+
+On 2026-11-24, `native-144` used the same kernel, loader, activation job
+and user volume as `native-141`. Its temporary helper included the original
+`com.apple.ReportCrash` and `com.apple.osanalytics.osanalyticshelper` launch
+jobs from the matching system image. The usual USB helper omits these jobs.
+ReportCrash started and produced a `mobileactivationd` report (IPS type
+309). A reader running as `mobile` obtained its termination summary.
+
+`native-145` read the saved report using the working helper plus the reader.
+It found two startup frames in `mobileactivationd` followed by `dyld`.
+The report classified the termination as `SIGNAL`, code 5, with
+`EXC_BREAKPOINT / SIGTRAP`. The summary did not identify a missing library,
+access error or particular failing operation. The UIK errors seen in the
+RAM-only runs remain a separate observation. Both runs returned to stock Android.
+
+These checks restored crash reporting for a diagnostic boot. Official
+activation and Developer Mode remain unavailable on this configuration.
+Only the diagnostic summary is recorded here. [Apple's IPS format reference](https://developer.apple.com/documentation/xcode/interpreting-the-json-format-of-a-crash-report)
+
+### Reading logs over the existing pairing
+
 The [`existing-pair`](experimental/native-usb/host/existing-pair.c) host tool takes
 the device's native USB identifier from usbmux. Use `info 0` for metadata or
 a new output file and a duration in seconds for syslog. The tool uses

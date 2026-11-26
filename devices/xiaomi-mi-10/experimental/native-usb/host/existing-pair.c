@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <stdint.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <time.h>
 #include <fcntl.h>
@@ -11,6 +12,7 @@ typedef struct idevice_private *idevice_t;
 typedef struct lockdownd_client_private *lockdownd_client_t;
 typedef struct lockdownd_service_descriptor *lockdownd_service_descriptor_t;
 typedef struct syslog_relay_client_private *syslog_relay_client_t;
+typedef struct mobileactivation_client_private *mobileactivation_client_t;
 typedef void *plist_t;
 extern int idevice_new_with_options(idevice_t *, const char *, int);
 extern int idevice_free(idevice_t);
@@ -60,18 +62,72 @@ extern const char *lockdownd_strerror(int);
 extern int syslog_relay_client_new(idevice_t, lockdownd_service_descriptor_t, syslog_relay_client_t *);
 extern int syslog_relay_client_free(syslog_relay_client_t);
 extern int syslog_relay_receive_with_timeout(syslog_relay_client_t, char *, uint32_t, uint32_t *, unsigned int);
+extern int mobileactivation_client_new(idevice_t, lockdownd_service_descriptor_t, mobileactivation_client_t *);
+extern int mobileactivation_get_activation_state(mobileactivation_client_t, plist_t *);
+extern int mobileactivation_client_free(mobileactivation_client_t);
+
+static void activation_timeout(int sig)
+{
+    (void)sig;
+    static const char message[] = "MobileActivation status probe timed out\n";
+    (void)write(STDERR_FILENO, message, sizeof(message) - 1);
+    _exit(124);
+}
+
+static int read_activation_state(idevice_t device, lockdownd_client_t lockdown)
+{
+    lockdownd_service_descriptor_t service = NULL;
+    mobileactivation_client_t activation = NULL;
+    plist_t value = NULL;
+    char *state = NULL;
+    puts("Starting MobileActivation over the paired session");
+    int rc = lockdownd_start_service(lockdown, "com.apple.mobileactivationd", &service);
+    if (rc) {
+        printf("Start MobileActivation: %d (%s)\n", rc, lockdownd_strerror(rc));
+        goto done;
+    }
+    rc = mobileactivation_client_new(device, service, &activation);
+    if (rc) {
+        printf("Connect MobileActivation: %d\n", rc);
+        goto done;
+    }
+    puts("Connected to MobileActivation; requesting current state");
+    rc = mobileactivation_get_activation_state(activation, &value);
+    if (!rc && value) plist_get_string_val(value, &state);
+    if (!rc && state && *state) {
+        printf("MobileActivation state: %s\n", state);
+    } else {
+        printf("MobileActivation state unavailable (query status %d)\n", rc);
+        if (!rc) rc = -1;
+    }
+done:
+    free(state);
+    if (value) plist_free(value);
+    if (activation) mobileactivation_client_free(activation);
+    if (service) lockdownd_service_descriptor_free(service);
+    return rc;
+}
 
 int main(int argc, char **argv)
 {
     if (argc != 4) {
-        fprintf(stderr, "usage: existing-pair DEVICE_ID info|restart|OUTPUT_PATH SECONDS\n");
+        fprintf(stderr, "usage: existing-pair DEVICE_ID info|restart|activation-state 0\n"
+                        "       existing-pair DEVICE_ID OUTPUT_PATH SECONDS\n");
         return 2;
     }
     const int restart = !strcmp(argv[2], "restart");
     const int info = !strcmp(argv[2], "info");
+    const int activation_state = !strcmp(argv[2], "activation-state") && !strcmp(argv[3], "0");
     int duration = atoi(argv[3]);
-    if (!restart && !info && (duration < 1 || duration > 180)) return 2;
+    if (!restart && !info && !activation_state && (duration < 1 || duration > 180)) return 2;
     setvbuf(stdout, NULL, _IOLBF, 0);
+    if (activation_state) {
+        struct sigaction action = {0};
+        action.sa_handler = activation_timeout;
+        sigemptyset(&action.sa_mask);
+        if (sigaction(SIGALRM, &action, NULL)) { perror("sigaction"); return 1; }
+        alarm(20);
+    }
     idevice_t device = NULL;
     lockdownd_client_t client = NULL;
     lockdownd_service_descriptor_t service = NULL;
@@ -101,13 +157,14 @@ int main(int argc, char **argv)
         if (value) plist_free(value);
         if (rc) goto done;
     }
-    if (info || restart) {
+    if (info || restart || activation_state) {
+        if (activation_state) rc = read_activation_state(device, client);
         if (read_existing(argv[1], &after, pair_after) || memcmp(pair_before, pair_after, sizeof(pair_before))) {
             rc = -1;
             goto done;
         }
         puts("Stored pair record bytes unchanged");
-        if (info) goto done;
+        if (!restart) goto done;
         diagnostics_relay_client_t diagnostics = NULL;
         rc = lockdownd_start_service(client, "com.apple.mobile.diagnostics_relay", &service);
         if (!rc) rc = diagnostics_relay_client_new(device, service, &diagnostics);

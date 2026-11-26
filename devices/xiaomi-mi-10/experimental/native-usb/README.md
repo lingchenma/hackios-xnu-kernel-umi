@@ -10,6 +10,71 @@ native USB loss seen during encrypted-file testing, its old-kernel control,
 and a separately pinned loader fix. It is not included in the original
 `stage-checkpoint.py` patch set.
 
+## Rebuilding the combined hardware and paired USB image
+
+The archived passcode packer filtered out the Wi-Fi, Bluetooth, audio DSP,
+speaker, microphone, camera, torch, modem, GNSS, SMS and sensor DSP arguments
+and enforced a 61 MiB payload limit. The USB-only job omissions below also
+assumed the modem was off. Reusing that profile on the daily data volume
+hid working hardware. The regular UMI `boot.args` still contained those options.
+
+From the repository root, on the build Mac with the two archived images and
+the original private build tools, choose an empty output name:
+
+```sh
+mkdir -p "$UMI_OUTPUT"
+python3 devices/xiaomi-mi-10/experimental/native-usb/tools/build-hardware-profile.py \
+  "$UMI_ARCHIVE" "$UMI_OUTPUT/umi-hardware.img"
+```
+
+`UMI_ARCHIVE` is the parent of the archived `umi-darwin-boot.hVUKqc`,
+`umi-darwin-data.679sy6`, `umi-native-xdci.ezTjFC`, `umi-devmode-handoff`,
+`umi-keybag-recovery` and `zig-toolchain` directories. Use the existing
+UMI-generated loader identity headers under `out/xiaomi-mi-10/` and the
+archived `ios-sdks/iPhoneOS16.5.sdk` for the Screen Time directory helper.
+The script checks the paired boot image and the baseline payload hashes, verifies
+the helper volumes against their embedded bytes, merges the original hardware
+files and the paired userspace, checks all packed entries and root permissions,
+then reads back the final boot image. The JSON beside the image lists all
+hardware-baseline-only paths and the exclusions. Raw device logs and firmware
+stay in the private build or output directories.
+
+The compact kernel uses the loader's existing zero-fill behavior. Its original
+mapped bytes, entry state and `__TEXT` address are compared before packaging.
+The loader gives the hardware arguments priority over the optional version
+string and rejects a truncated command line. Use the temporary `fastboot boot`
+and delayed USB procedure below. See the [device results](../../README.md#hardware-usb-regression)
+for the configuration actually booted and the limits of the hardware checks.
+
+Starting with candidate v5, the boot script invokes `screentime-store` before
+launchd. The persistent UFS mount skips the original skeleton pass on later
+boots. This check drops to mobile, creates missing Screen Time directories
+with their skeleton modes and checks access to existing directories. It opens
+directories only, rejects symlinks at those entries, and leaves existing
+contents and permissions intact. The screen and hardware results recorded for
+v4 predate this change.
+
+Candidate v6 built the existing UMI Bluetooth support library with an
+after-unlock check for the Bluetooth system group's cache directory on HFS.
+If access fails with `EACCES`, or a required directory is missing, the daemon
+asks the native container manager to restore the existing group's standard
+directory structure. The daemon logged the OS result. All 646
+helper entries passed readback. Comparison with v5 found a single changed
+entry, `/lib/libhakios.bluetooth.dylib`. The v6 image SHA-256 is
+`4b61b4272de02767aee150d522d4dfb98f037b2b46c5b2db0a72c729c637ac10`.
+On the November 25 physical boot, the container manager denied the daemon's
+request with code 55, and the cache directory still returned `EACCES`. The
+daemon also exited with `SIGSEGV` when Settings turned Bluetooth off.
+[Scan counts and Settings process state](../../README.md#bluetooth-v6-device-test)
+
+Starting with v9, the Bluetooth check reads directory metadata from within
+the daemon after unlock. The host test covers a missing directory, search
+permission denial, a symlink and preservation of existing data. To collect a
+native crash report in a diagnostic boot, pass `--bluetooth-crash-reports`
+to include the original 20F66 on-demand ReportCrash job. The v9 device image
+uses the same kernel as the v8 already on the phone. Its helper adds the
+reporter job and changes the Bluetooth library. All 647 entries passed readback.
+
 ## Sources and prerequisites
 
 - `driver/UmiDwc3Xdci.cpp`: SM8250 DWC3 peripheral adapter, UMI HS PHY values,
@@ -104,6 +169,13 @@ Use `existing-pair DEVICE_ID info 0` or
 `existing-pair DEVICE_ID /path/to/new-capture.raw 60` when verification must
 use an already saved pairing. `DEVICE_ID` is the native USB identifier from
 usbmux, separate from the Fastboot or firmware diagnostic identifier.
+
+With a helper that includes the stock MobileActivation job,
+`existing-pair DEVICE_ID activation-state 0` reads the state from the daemon
+through an existing encrypted pairing. A successful query prints the returned
+state. A service error returns a nonzero exit code. A 20-second timeout on the
+whole probe exits with code 124. See the [paired device test](../../USB-PAIRING.md#status-query-using-the-saved-pairing)
+and the [libimobiledevice read API](https://docs.libimobiledevice.org/libimobiledevice/latest/mobileactivation_8h.html).
 
 For a selected file, pass its `/DCIM/...` path and a new local output path.
 The AFC tool only opens remote files read-only, limits downloads to 64 MiB,

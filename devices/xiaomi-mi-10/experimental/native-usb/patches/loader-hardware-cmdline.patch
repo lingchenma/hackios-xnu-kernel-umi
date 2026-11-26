@@ -1,0 +1,51 @@
+--- a/loader.c
++++ b/loader.c
+@@ -3515,6 +3515,7 @@
+ 			ba->commandLine[n++] = *c;
+ 		}
+ 		for (int shift = 60; shift >= 0 && n < BOOT_LINE_LENGTH - 1; shift -= 4) {
++			if (shift && !(address >> shift)) continue;
+ 			ba->commandLine[n++] = hex[(address >> shift) & 0xf];
+ 		}
+ 		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
+@@ -3529,6 +3530,7 @@
+ 			ba->commandLine[n++] = *cur;
+ 		}
+ 		for (int shift = 60; shift >= 0 && n < BOOT_LINE_LENGTH - 1; shift -= 4) {
++			if (shift && !(address >> shift)) continue;
+ 			ba->commandLine[n++] = hex[(address >> shift) & 0xf];
+ 		}
+ 		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
+@@ -3544,6 +3546,7 @@
+ 			ba->commandLine[n++] = *c;
+ 		}
+ 		for (int shift = 60; shift >= 0 && n < BOOT_LINE_LENGTH - 1; shift -= 4) {
++			if (shift && !(address >> shift)) continue;
+ 			ba->commandLine[n++] = hex[(address >> shift) & 0xf];
+ 		}
+ 		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
+@@ -3557,6 +3560,7 @@
+ 			ba->commandLine[n++] = *c;
+ 		}
+ 		for (int shift = 60; shift >= 0 && n < BOOT_LINE_LENGTH - 1; shift -= 4) {
++			if (shift && !(address >> shift)) continue;
+ 			ba->commandLine[n++] = hex[(address >> shift) & 0xf];
+ 		}
+ 		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
+@@ -3566,7 +3570,7 @@
+ 		static const char prefix[] = "hakios_kver=";
+ 		uint32_t before = n, need = (uint32_t)(sizeof(prefix) - 1 + str_len(pi.kernel_version) + 1);
+ 
+-		if (n + need < BOOT_LINE_LENGTH - 1) {
++		if (n + need + str_len(pi.cmdline) < BOOT_LINE_LENGTH) {
+ 			for (const char *c = prefix; *c; c++) {
+ 				ba->commandLine[n++] = *c;
+ 			}
+@@ -3591,6 +3595,7 @@
+ 	if (*rest != 0) {
+ 		print("WARNING: the kernel command line is TRUNCATED: %d characters of the payload's cmdline did not fit in the "
+ 		    "%d the kernel has; the last argument is cut\n", (uint64_t)str_len(rest), (uint64_t)(BOOT_LINE_LENGTH - 1));
++		return 0;
+ 	}
+ 	print("cmdline: %d of %d characters\n", (uint64_t)n, (uint64_t)(BOOT_LINE_LENGTH - 1));
+ 
