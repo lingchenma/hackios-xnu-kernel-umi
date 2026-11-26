@@ -111,6 +111,7 @@ Mac 复用原有信任记录读到 iOS 16.5 和 `iPhone10,3`，连续采集 60 �
 
 | 日期 | 问题 | 原因 | 修复 | 提交 |
 |---|---|---|---|---|
+| 2026-11-26 | 持久数据卷上「设置 → 屏幕使用时间」打开卡死 | `mkjobs.py` 清除了 `com.apple.ScreenTimeAgent.plist` 的 `LaunchEvents`；在首次解锁前被唤醒时（`MKBUserUnlockedSinceBoot() == 0`），`ScreenTimeAgent` 永远等不到 `com.apple.mobile.keybagd.first_unlock`，导致 `STAdminPersistenceController` 与小组件在 `CoreData` XPC 同步调用中死等 | 在 `mkjobs.py` 与 `build-hardware-profile.py` 中为 `com.apple.ScreenTimeAgent.plist` 保留 `LaunchEvents.com.apple.notifyd.matching`；实机验证「屏幕使用时间」与小组件均 0 卡顿打开并加载历史记录（新增使用记录持久化仍报 `com.apple.siri.context` Code 7 待修） | 本次提交 |
 | 2026-11-26 | iOS 下插在 Mac USB-C 口充电充不进去、净放电（−255 至 −1261 mA） | UEFI 将 SMB5 `USBIN_CURRENT_LIMIT_CFG_REG` 留在 500 mA，即使 Mac 广播 Type-C 3.0 A（`TYPE_C_SNK_STATUS=0x2`），原只读驱动也未抬高 ICL | 在 `umi_pm8150b_battery.h` 增加受 `hakios_spmi_lock()` 保护的 HLOS SPMI 写通道，按 Type-C Rp / APSD 设定 `SW_OVERRIDE_HC_MODE` ICL 并触发 `AICL_CMD_REG` 重跑；`v12fix`/`v12final` 实测 AICL 稳定在 1700 mA，净充电 `+445`–`+733 mA` | 本次提交 |
 | 2026-11-25 | 蓝牙设置搜不到设备且缓存报错 | 第四/六版中 `bluetoothd` 容器 `Library` 权限异常触发 `EACCES`，主动调用容器管理器重建目录被拒（错误码 55） | 移除无效重建请求，改为解锁后以服务身份只读核查容器目录并保留原装按需 `ReportCrash` 作业，第九版设置实机搜到设备；定位 `Library` 属主 −2/模式 000 | `31726b4` |
 | 2026-11-25 | iOS 状态栏电量数字停在开机值 80、配对报告无电池 | `battery=1` 走加载器路径且 `boot.args` 停在固件只读缓存 | 通过 PM8150B 只读双缓冲读取真值直报 `HakiosBattery`，解锁后电量与安卓同为 18% 并随充放电实时更新 | 本次提交 |

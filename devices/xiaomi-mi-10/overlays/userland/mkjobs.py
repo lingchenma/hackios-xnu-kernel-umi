@@ -305,9 +305,15 @@ if rest:
         program = job.get('Program') or (job.get('ProgramArguments') or [''])[0]
         if not job.get('MachServices') or not present(program):
             continue
+        notifyd_events = None
+        if label == 'com.apple.ScreenTimeAgent':
+            notifyd_events = job.get('LaunchEvents', {}).get('com.apple.notifyd.matching')
         for key in ('RunAtLoad', 'KeepAlive', 'StartInterval', 'StartCalendarInterval', 'WatchPaths',
                     'QueueDirectories', 'StartOnMount', 'LaunchEvents'):
             job.pop(key, None)
+        if notifyd_events:
+            # ScreenTimeAgent waits on launchd's first_unlock notifyd stream when spawned before unlock.
+            job['LaunchEvents'] = {'com.apple.notifyd.matching': notifyd_events}
         job['StandardErrorPath'] = '/dev/null' if os.environ.get('CONSOLE_ERR') == '0' else '/dev/console'
         if label in oslog:
             job.setdefault('EnvironmentVariables', {})['OS_ACTIVITY_DT_MODE'] = 'YES'

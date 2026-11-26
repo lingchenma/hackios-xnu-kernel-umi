@@ -164,6 +164,15 @@ def make_helper(full, paired, tmp, check_tools, sdk, crash_reports=False, inspec
     require(job.get('ProgramArguments') == ['/redwood/bin/cc-check'], 'unexpected CommCenter launcher')
     job['ProgramArguments'] = ['/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter']
     plist.write_bytes(plistlib.dumps(job))
+    # ScreenTimeAgent waits on LaunchEvents notifyd matching for first_unlock when woken before unlock.
+    st_path = 'LaunchDaemons/com.apple.ScreenTimeAgent.plist'
+    require(st_path in records, 'missing ScreenTimeAgent launchd job')
+    stock_st = plistlib.loads((REPO / 'sysimage/rootfs/System/Library' / st_path).read_bytes())
+    notifyd_events = stock_st.get('LaunchEvents', {}).get('com.apple.notifyd.matching', {})
+    require('com.apple.mobile.keybagd.first_unlock' in notifyd_events, 'missing ScreenTimeAgent first_unlock LaunchEvent')
+    st_job = plistlib.loads((dest / st_path).read_bytes())
+    st_job['LaunchEvents'] = {'com.apple.notifyd.matching': notifyd_events}
+    (dest / st_path).write_bytes(plistlib.dumps(st_job, fmt=plistlib.FMT_BINARY))
     # An initialized UFS volume returns from mount_writable() before applying
     # var.skel. Reconcile the Screen Time store before any service opens it.
     program = 'bin/screentime-store'
