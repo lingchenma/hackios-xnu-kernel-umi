@@ -1,0 +1,26 @@
+--- a/iokit/Kernel/hakios.battery.cpp
++++ b/iokit/Kernel/hakios.battery.cpp
+@@ -132,7 +132,13 @@
+ 	setVoltage(b->voltage_uv > 0 ? (unsigned) (b->voltage_uv / 1000) : 0);
+ 	setAmperage(b->current_ua / 1000);
+ 	number("InstantAmperage", b->current_ua / 1000);
+-	number("Temperature", b->temperature_hundredths);
++	if (b->temperature_hundredths != -27300) {
++		number("Temperature", b->temperature_hundredths);
++	} else if (properties->getObject("Temperature")) {
++		properties->removeObject("Temperature");
++		removeProperty("Temperature");
++		settingsChangedSinceUpdate = true;
++	}
+ 	if (b->charge_uah > 0) {
+ 		number("AppleRawCurrentCapacity", b->charge_uah / 1000);
+ 	}
+@@ -147,7 +153,7 @@
+ 		setCycleCount((unsigned) b->cycles);
+ 	}
+ 
+-	if (b->external) {
++	if (b->external && (b->usb_type || b->usb_voltage_uv > 0 || b->usb_current_ua > 0)) {
+ 		OSDictionary * adapter = OSDictionary::withCapacity(6);
+ 		long long mv = b->usb_voltage_uv / 1000, ma = b->usb_current_ua / 1000;
+ 		OSNumber * n;

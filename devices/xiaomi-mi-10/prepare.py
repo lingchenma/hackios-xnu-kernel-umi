@@ -71,6 +71,8 @@ def kernel():
             source = ROOT / 'drivers' / sub / Path(target).name
             if target == "bsd/dev/hakios.cell.c":
                 stage_patched_file(source, KERNEL / target, DEVICE / 'overlays/xnu/hakios.cell.patch')
+            elif target in ('bsd/dev/hakios.battery.c', 'iokit/Kernel/hakios.battery.cpp'):
+                stage_patched_file(source, KERNEL / target, DEVICE / 'overlays/xnu' / (source.name + '.patch'))
             else:
                 copy_changed(source, KERNEL / target)
     external = subprocess.check_output(['python3', str(ROOT / 'tools/hakios-config.py'),

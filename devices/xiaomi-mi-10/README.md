@@ -15,7 +15,7 @@ The previous UMI kernel and userland history is retained by the integration merg
 | 改密、错误计数与等待 | `native-127/128` 验证改密互斥，锁屏和改密合计 8 次错误后经安卓重启仍执行 32 秒等待，到期后正确密码可用、旧密码被拒绝 | 8 MiB 独立卷，使用合成密码和受保护测试条目。[实机结果](experimental/native-keybag-transaction/gate-recovery-results.json) |
 | 改密时服务中断 | `native-131` 发现保存失败后认证服务未自动恢复。`native-132` 验证提交前失败后原密码和条目可用，扣次后服务退出也能自动恢复。`native-136` 在新密码已落盘、服务尚未安装新记录或回执时中断，自动重启后新密码可用、旧密码被拒绝、原条目可读，只推进一代 | `native-138` 跨整机重启读回第 4 代，确认新密码可用、旧密码被拒绝、最初的条目可读。132、136、138 均同步成功并返回原厂安卓。[故障记录](experimental/native-keybag-transaction/persistent-fault-results.json) |
 | 关闭密码 | `native-132/138` 均验证清空请求被拒绝。138 在改密并重启后复测，提交序号和袋内容保持一致，原受保护条目仍可读 | 尚未实现成功关闭密码后的数据处理，也未在真实用户数据上清空密码 |
-| 开发者模式 | `native-137` 解锁后成功复用原有 USB 配对，读到开发者模式关闭。请求显示设置开关时，手机的 `lockdownd` 明确报告设备未激活并拒绝启动服务。Xcode 也识别到 iOS 16.5 并报告未激活 | USB 会话和原生日志读取已通过。此项等待系统正常激活后再验收开关、重启确认和状态回读；密码测试可独立继续。[USB 验证记录](USB-PAIRING.md#developer-mode) |
+| 开发者模式 | `native-137` 解锁后成功复用原有 USB 配对。手机拒绝显示开发者开关，原因是设备未激活；Xcode 报告相同状态 | 在原用户环境恢复原厂激活服务后，`native-141` 的配对与日志读取正常，激活状态查询两次超时，服务反复退出。同一内核的无界面对照 `native-143` 仍报告 UIK 操作不受支持。原厂崩溃报告在 `native-144/145` 确认服务启动时发生 `SIGTRAP`，具体原因未定。小米 10 尚无已知的苹果官方激活路径。[实机崩溃报告摘要](USB-PAIRING.md#stock-crash-report-from-the-existing-user-environment) |
 
 ### 日常使用还剩哪些验收
 
@@ -31,6 +31,67 @@ The previous UMI kernel and userland history is retained by the integration merg
 整卷加密单独跟踪。当前 `/private/var` 仍未整体加密。后续还有保护类和钥匙串迁移、真实 UFS 加密读写与启动恢复、正式卷初始化与验收三个阶段。[加密计划](ENCRYPTION-PLAN.md)
 
 [锁屏历史](LOCKSCREEN-PASSCODE.md) · [后台测试及排除的轮次](experimental/native-keybag-transaction/README.md)
+
+<a id="hardware-usb-regression"></a>
+
+### 2026-11-25 · 完整硬件与锁屏、USB 的合并验证
+
+之前用于密码和 USB 的临时打包脚本会主动过滤 Wi-Fi、蓝牙、音频 DSP、扬声器、麦克风、相机、手电筒、SDX55、GPS、短信及传感器 DSP 的启动参数。该脚本为 61 MiB 的测试载荷预留空间。关闭基带后，还需要去掉测试版的通话服务作业，否则 SpringBoard 会在启动时一直等待。后来用这套配置验证日常功能，才出现多项功能一起消失。普通 UMI 构建仍保留相关驱动和配置。[旧 USB 测试的原因](USB-PAIRING.md#why-the-previous-images-went-black)
+
+对两个归档镜像中实际打包的 APFS 卷逐项比对，硬件基线独有 148 个路径，其中固件树 101 项、SDX55 资源 14 项、工具 27 项、启动作业 5 项、测试数据 1 项（计数含目录）。除已知问题外，还涉及手电筒、GNSS、短信、待机采样，以及相机、GPU、电池和网络诊断工具。恢复镜像从硬件基线补齐载荷，沿用配对版本的激活配置，并停用两个会主动保持亮屏或反复探测存储的实验作业。原有七个 GPU 固件的内容在两个输入镜像中完全一致。
+
+第四版镜像使用原用户数据临时引导。内核装入后的字节、入口和 `__TEXT` 地址与配对版本一致。辅助卷根目录为 `0755`，645 个条目通过独立读回，实际内核命令行为 606/607 字符。CommCenter 由系统直接启动，避免旧测试工具在无卡时等待约 100 秒才运行原生服务。真机基础启动自检 21/21 通过。
+
+| 项目 | 本轮真机结果 |
+|---|---|
+| 锁屏、壁纸、显示 | 实际画面有彩色壁纸、时间及底部按钮，原密码完成首次认证解锁。界面合成持续产生 OpenGL 绘制帧；独立 Metal 运算尚未复测。 |
+| 相机、手电筒 | 观察到前置 S5K3T2 与后置 S5KHMX 都实际开始送流，手电筒按 iOS 请求亮、灭。拍照保存和录像回放仍需单独验收。 |
+| 麦克风、扬声器 | 语音备忘录出现录音波形，驱动连续每秒收到 48,000 帧，有非零峰值且读错误为 0。iOS 播放非静音数据时功放启动，静音后正常关闭。 |
+| 指南针、定位服务 | Compass 读取到两千多个磁力计样本。「设置 → 隐私与安全」的定位入口得到用户确认。室外卫星定位精度待测。 |
+| Wi-Fi、蓝牙 | 原生 Wi-Fi 服务一次扫描返回 37 个结果，自动加入时未选到网络，网页访问待验。蓝牙能打开，设置的搜索列表为空。蓝牙服务在一轮扫描中记录 47 条 BLE 广播，设置会话收到 0 条。 |
+| USB | 原密码解锁后，Mac 使用既有配对完成加密连接并读取 275,064 字节系统日志。配对记录前后相同。 |
+| 蜂窝、通话、短信 | SDX55 两卡槽均报告无卡，与原厂安卓一致。原生 CommCenter 能应答 SpringBoard，但首次挂接时基带尚未就绪。插卡后仍须复查挂接时序、注册、数据与语音短信。 |
+
+临时镜像 `umi-hardware-v4.img` 的 SHA-256 为 `8ccb0739682ce2b421c37983b6d8dc14e45e557e6eaa1349c93c0804eda4f3c5`。真机使用 `fastboot boot`，正常开机用的安卓启动分区保留原样。[构建、读回校验和启动说明](experimental/native-usb/README.md#rebuilding-the-combined-hardware-and-paired-usb-image)
+
+本轮主机回归覆盖显示、Metal 启动参数、相机会话与预览、SDX55 设置及无卡状态、解锁后 USB 交接窗口。整仓 `prepare.py verify` 仍会报告提交 `4b09a24` 修改过的 `xnu/files/osfmk/arm64/loader_return.c` 与上游模板清单不一致，本次归档镜像的独立构建和读回已通过。
+
+**屏幕使用时间。** 旧提交 `c7dcce0` 隔离了 PosterBoard 的壁纸存储，并在首次初始化时为 ScreenTimeAgent 创建数据库目录。第四版保留了原版的隔离库、目录清单和 ScreenTimeAgent 作业。实机记录了 `store isolation installed`。这次 06:13:10，设置进入 `STAdminPersistenceController`，随后界面快照超时，10 秒的场景更新看门狗也触发。现有日志没有报告该数据库已删除。另查到持久卷已初始化时，启动代码会提前返回，跳过目录清单。第五版在 launchd 启动前以 mobile 身份补查目录，缺失时才创建，保留现有数据文件。主机测试覆盖首次创建、重复启动、保留文件及 inode、拒绝符号链接和同名普通文件，镜像 646 个条目通过读回。与第四版逐项对比，辅助卷仅变动启动脚本及新增的目录检查工具，内核、加载器代码、设备树和硬件参数一致。页面能否恢复仍须在实机上确认。[旧修复](#screen-time-and-wallpaper-storage)
+
+**第九版复查。** 11 月 25 日 22:19:34，设置创建了 `STAdminPersistenceController`；22:20:43 界面快照超时，22:20:49 起多次触发 10 秒的场景更新看门狗。第九版的启动日志记录了 PosterBoard 壁纸存储隔离已加载。镜像中的隔离库及 ScreenTimeAgent 作业和此前硬件基线逐字节一致，启动脚本也调用了数据库目录检查。该次操作的日志没有出现 `RMAdminStore-Local.sqlite` 文件名或该库被删除的记录。页面卡顿已复现。
+
+**第十版数据库实测。** 11 月 25 日在原用户数据卷上、launchd 启动前，以 `mobile` 身份检查。既有 `Application Support` 和 `com.apple.remotemanagementd` 都可写、可进入。主库 `RMAdminStore-Local.sqlite` 可读，大小为 516,096 字节，16 字节 SQLite 文件头有效；WAL 为 2,344,312 字节，SHM 为 32,768 字节。三个文件的属主、属组均为 501。检查仅读取元数据和主库文件头，未读取使用记录或重建文件。这次启动没有复现旧故障中的数据库缺失。库页和 WAL 的一致性、设置主线程的阻塞点仍待确认。镜像与第九版只有目录检查程序和它的启动命令发生变化。
+
+**蓝牙搜索（第四版实机）。** 11 月 25 日 06:09:16、22、35，`bluetoothd` 在三轮扫描中分别记录 54、39、47 条 BLE 广播，每轮丢包均为 0。最后一轮结束时，设置会话报告收到 0 条。同期也发起过经典蓝牙查询，BLE 计数无法判断经典耳机能否被发现。06:09:22 设置请求关闭蓝牙，次秒守护进程因 `SIGSEGV` 退出。重启后系统找到了蓝牙自己的共享容器，但 SQLite 对其 `Library/Database` 执行 `lstat` 返回 `EACCES`。“已配对设备”缓存创建失败一次，“其他设备”缓存失败八次，扩展错误码均为 3338。设置会过滤广播，这些记录还不能确定缓存错误是否足以解释空列表。旧提交 `b7122b2` 记录过经典设备发现和加密配对，本轮主机 H4 分帧及 QCA 应答测试通过。
+
+**第六版候选。** 用户解锁后，现有蓝牙兼容库检查 HFS 持久卷上的蓝牙缓存目录。遇到访问被拒或必需目录缺失时，它才请求原生容器管理器恢复现有蓝牙组的标准目录结构，并记录结果。主机测试覆盖健康目录、锁屏、系统拒绝请求、符号链接及已有文件的内容和 inode。镜像的 646 个条目已读回校验，与第五版相比只有 `/lib/libhakios.bluetooth.dylib` 变化。[构建与验证说明](experimental/native-usb/README.md#rebuilding-the-combined-hardware-and-paired-usb-image)
+
+11 月 25 日用原有配对读取第四版报告目录，解锁后又完成了系统报告归集。`DiagnosticLogs` 为空，归集前后均未找到 `bluetoothd` 的独立报告。系统日志记录了 PID 24 因 `SIGSEGV` 退出，随后 PID 316 再次扫描。重启时保留的控制台也未找到该次蓝牙故障的调用栈。
+
+<a id="bluetooth-v6-device-test"></a>
+
+**第六版实机验证（11 月 25 日）。** 通过原生诊断服务重启，从原厂安卓临时启动校验过的第六版镜像。原密码解锁后，Mac 使用现有配对成功采集 iOS 系统日志。下表时间取自这次启动的手机日志。
+
+| 观察项 | 实机结果 |
+|---|---|
+| 设备发现 | 06:52:55、06:53:07，蓝牙服务分别统计到 21、30 条 BLE 广播，丢包均为 0。两轮设置会话各收到 0 条。尚未验证发现可配对的经典蓝牙设备。 |
+| 关闭蓝牙 | 06:52:56，设置发起关蓝牙请求，PID 25 在同一秒因 `SIGSEGV` 退出。系统重新启动了 PID 200，随后恢复扫描。 |
+| 缓存目录 | 新进程请求容器管理器恢复目录，系统返回 `client is not entitled`（代码 55）。访问 `Library/Database` 仍返回 `EACCES`（13），“已配对设备”和“其他设备”缓存仍打不开。 |
+| 设置返回桌面 | 用户看到打开蓝牙后设置退回桌面。06:53:07，SpringBoard 记录了来源为 `HomeButton` 的返回桌面请求；下一秒设置仍为 PID 195，状态为 `suspended, isAlive: true`。本次归集没有找到设置或蓝牙服务的独立崩溃报告。 |
+
+**第六版状态栏电量（11 月 25 日）。** 手机 19:22 的桌面截图右上角显示数字 80，图标内只有一小段红色填充，并带有闪电。启动日志曾记录 80%。截图前后，内核在 19:21:33 以 3713 mV 估算 12%，在 19:24:33 以 3704 mV 估算 10%。同期配对 USB 电池接口返回 `BatteryCurrentCapacity=100`、`HasBattery=false`、`GasGaugeCapability=false`。第四版和第六版的启动参数都含有 `battery=1`，这会选择加载器的电池读取路径并跳过 ADSP 电量计。红色填充与低电量估值相符，数字与开机值相同；实际剩余容量和数字停留在 80 的具体位置还未确认。后续用电量计样本核对系统电源服务和状态栏的更新。
+
+<a id="umi-battery-device-test"></a>
+
+**PM8150B 电量计与 SMB5 充电（11 月 25 日）。** 原厂安卓的 `bms`、`battery` 分别对应 PM8150B 电量计和 SMB5 充电器。在同一根 Mac USB 线上，安卓报告正在充电，电量从 12% 升到 18%，充电计数也随之增加。第七版保留 `battery=1` 的固件初始化，通过 PMIC 的只读接口检查电量及电压、电流的两份寄存器读数一致后，将测量值公布给 iOS 电源服务。USB 连接、充电阶段和电池端净电流分别判断。镜像对比确认 646 个用户态条目以及 GPU、显示和 USB 启动参数与第六版相同。
+
+| 验证项 | 结果 |
+|---|---|
+| 状态栏与系统电源服务 | 切换前安卓为 18%。第七版解锁后用户看到接近 18%，配对接口同时报告 `HasBattery=true`、`GasGaugeCapability=true`、`BatteryCurrentCapacity=18`。随放电电量计随后报告 17%。第六版的开机数字滞留问题在这次验证中已消失。 |
+| Mac USB 数据口（第八版） | 第八版 SMB5 记录输入有效、充电使能、USB 输入未暂停，识别结果为 SDP（普通下行数据端口）。输入限流及自动检测后的限流均为 500 mA。电池端多次测得净放电，例如 −538 mA，此时 iOS 报告外部电源已接入、未在充电。 |
+| SMB5 充电修复（2026-11-26，`v11diag`/`v12fix`/`v12final`） | `v11diag` 实机读出 Mac USB-C 口在 `TYPE_C_SNK_STATUS_REG`（`0x215:0x06`）广播 `0x02`（Type-C 3.0 A），`USBIN_LOAD_CFG_REG` 已启用 `ICL_OVERRIDE_AFTER_APSD_BIT`，`FCC=1500 mA`、`FV=4400 mV`，仅 UEFI 将 `USBIN_CURRENT_LIMIT_CFG_REG`（`0x213:0x70`）留在 500 mA。`v12fix`/`v12final` 确认 `0x213`/`0x216`/`0x210` 的 SPMI 属主均为 0（HLOS），按 Type-C Rp（3.0 A / 1.5 A）优先与 APSD 回退配置 `SW_OVERRIDE_HC_MODE` 并触发 `AICL_CMD_REG`（`0x216:0x44`）重跑 AICL。实机 `ICL(max/status/settled)` 升至 `3000/1700/1700 mA`，电池净电流转正至 `+445`–`+733 mA`，`charging=1`，桌面右上角显示绿色充电图标与闪电；回退安卓前后 `Charge counter` 分别实增 `+22,183 uAh`（`v12fix` 90 秒，本地构建截图已确认）和 `+15,685 uAh`（`v12final` 85 秒）。 |
+
+本次 `v12fix`/`v12final` 在 `oem darwin-usb-delay` 启动后、未执行 `oem pair-usb` 交接的阶段完成验证（温度仍由 UEFI 缓存提供 28–30 °C；若执行 `oem pair-usb`，`charger-owner.patch` 会将缓存温度置为 −273 °C 并由 `hakios.battery.cpp.patch` 移除 `Temperature` 属性）。切回 500 mA 普通 SDP 端口的回退逻辑已合入代码，和独立墙充/PD 充电头一样仍待实机单独切换复测。寄存器定义及转换依据来自[小米 UMI 燃料计驱动](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/umi-q-oss/drivers/power/supply/qcom/fg-util.c)、[SMB5 寄存器定义](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/umi-q-oss/drivers/power/supply/qcom/smb5-reg.h)和[SMB5 限流逻辑](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/umi-q-oss/drivers/power/supply/qcom/smb5-lib.c)。
 
 ## 第九版蓝牙搜索实机记录
 

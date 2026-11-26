@@ -33,7 +33,8 @@ Its status follows.
 ## Xiaomi Mi 10 (UMI, Snapdragon 865): status
 
 These features were checked in RAM sessions on the phone (`fastboot boot`). A reboot returns
-the phone to Android. The latest cellular call and SMS checks were on **2026-11-15**. The default boot arguments are
+the phone to Android. The latest cellular call and SMS checks were on **2026-11-15**, and hardware,
+Bluetooth and charging updates are current through **2026-11-26**. The default boot arguments are
 [`devices/xiaomi-mi-10/boot.args`](devices/xiaomi-mi-10/boot.args); building and running are described in
 [devices/xiaomi-mi-10/README.md](devices/xiaomi-mi-10/README.md).
 
@@ -42,14 +43,14 @@ the phone to Android. The latest cellular call and SMS checks were on **2026-11-
 | Area | Boot arguments | Notes |
 |---|---|---|
 | iOS 16.5 user space: lock screen, home screen, stock apps, Simplified Chinese resources | — | layer 2, built from your own IPSW |
-| Settings → Screen Time | — | Opens on iOS 16.5 after isolating the wallpaper store. [Cause and validation](devices/xiaomi-mi-10/README.md#screen-time-and-wallpaper-storage) |
+| Settings → Screen Time | — | Opened on the November 15 RAM build. Settings hangs on the November 25 persistent-data build. [Earlier repair](devices/xiaomi-mi-10/README.md#screen-time-and-wallpaper-storage) · [Current investigation](devices/xiaomi-mi-10/README.md#hardware-usb-regression) |
 | Home screen idle | `cpufreq=1` | The UMI build omits the unsupported Visual Voicemail job. Average XNU CPU load fell from 21.6% to 2.1% in a two-minute test. [Thermal comparison](devices/xiaomi-mi-10/README.md#home-screen-idle-heat) |
 | Touch screen (FTS), multitouch, power and volume keys | `umi_touch=1 umi_keys=1` | |
 | All eight CPU cores at their frequencies | `cpus=8 cpufreq=1` | `bootcpu=7 cpus=7` instead, to fetch live logs over USB |
 | GPU rendering on the Adreno 650 (OpenGL ES through Mesa) | `gpu=1` | at the stock maximum of 587 MHz |
 | AMOLED brightness | — | DSI DCS `0x51`, with backboardd hooks |
 | Speakers and microphone | `adsp=1 adsp_umi=1 sound=4 mic=4` | through the audio DSP |
-| Battery level, UEFI charger protocol | `battery=1` | |
+| PM8150B fuel gauge, battery indicator and SMB5 charging | `battery=1` | v7 reported 18% on both Android and iOS. On 2026-11-26, `v12fix`/`v12final` raised SMB5 ICL on a 3.0 A Type-C Mac link and re-ran AICL (`3000/1700/1700 mA`), turning net battery current positive (`+445` to `+733 mA`, `charging=1`) with increased Android `Charge counter` across the session (tested pre-`oem pair-usb`; wall adapters and 500 mA fallback still need separate rechecks). [Physical results](devices/xiaomi-mi-10/README.md#umi-battery-device-test) |
 | Vibration | `umi_haptic=5` | |
 | Flashlight | `torch=3` | channel 0 only, 125 mA at most, off after 30 s or at 45 °C ([FLASHLIGHT.md](devices/xiaomi-mi-10/FLASHLIGHT.md)) |
 | **Wi-Fi** (QCA6390 over PCIe/MHI): scanning, joining, browsing | `wifi=1` | **fixed 2026-11-07**, see below |
@@ -64,7 +65,7 @@ the phone to Android. The latest cellular call and SMS checks were on **2026-11-
 |---|---|---|
 | Rear camera (S5KHMX, `cam=5`) | real preview and photos saved to the library; 3008×2256 RAW10 source, AK7377 contrast focus in a conservative, uncalibrated range | front camera (S5K3T2) and the other rear modules; calibrated focus; a separately confirmed save-and-reopen of full-resolution photos ([CAMERA.md](devices/xiaomi-mi-10/CAMERA.md)). `cam=5` is not yet in the committed `boot.args` |
 | Metal (`metal=1`) | native buffers, command queues and blits verified; an AIR shader executed on the Adreno 650 in an isolated test | a render pipeline and a Metal compositor: the home screen stays on OpenGL ES ([METAL.md](devices/xiaomi-mi-10/METAL.md)) |
-| Bluetooth (QCA6390 over H4, `umi_bt=1`) | Device discovery in Settings confirmed on v9 by the user and the phone log. | The daemon skips some unpaired devices while its cache is inaccessible. Switching Bluetooth off still crashes the daemon. Pairing and audio on v9 remain unverified. [Device findings](devices/xiaomi-mi-10/README.md#第九版蓝牙搜索实机记录) |
+| Bluetooth (QCA6390 over H4, `umi_bt=1`) | Device discovery in Settings confirmed on v9 (`31726b4`) by the user and twice in the phone log (`Discovered device`). | Running as UID/GID 501, the daemon still gets `EACCES` on `Library` (owner `-2`, mode `000`) and skips some unpaired devices; switching Bluetooth off still exits with `SIGSEGV` before restart. Pairing and audio remain unverified. [Device findings](devices/xiaomi-mi-10/README.md#第九版蓝牙搜索实机记录) |
 | Compass accuracy | the dial follows the phone; hard iron is calibrated by one closed flat turn | the mapping of the sensor's X/Y axes to the phone's frame still needs correcting; without the SLPI fused orientation the heading assumes the phone lies flat |
 | SDX55 cellular calls | Outgoing calls from the Phone keypad and Recents, the system call screen, speaker switching, and hangup verified on iOS 16.5 | In-call keypad (DTMF) is pending. Incoming calls and microphone mute still need hardware verification. [Call setup and validation](devices/xiaomi-mi-10/README.md#sdx55-outbound-call-ram-test) |
 | Native CommCenter on SDX55 | Reads SIM readiness, the serving operator, and the active IPv4 Internet session as PDP 0 on `en1`. Disconnect, reconnect, calls, SMS, and browsing passed on the RAM test image. | The SDX55 driver owns session start and stop. [Scope and validation](devices/xiaomi-mi-10/README.md#native-commcenter-ram-test) |
@@ -84,6 +85,8 @@ to read iOS 16.5 and `iPhone10,3` and capture 60 seconds of native system logs
 (1,449,984 bytes, 9,023 lines). The pairing record was unchanged, and the phone
 returned to stock Android. The cause of the USB drop before first unlock is
 still unknown. [USB handoff comparison](devices/xiaomi-mi-10/USB-PAIRING.md#handoff-after-first-unlock-2026-11-21).
+
+On 2026-11-25, a temporary Mi 10 image restored the hardware configuration removed for isolated passcode and USB tests. With both SIM slots empty, the phone displayed its lock-screen wallpaper, accepted the existing passcode, showed Location Services in Settings and reused its USB pairing. [Per-device results and remaining tests](devices/xiaomi-mi-10/README.md#hardware-usb-regression)
 
 ### Lock-screen passcode and data protection
 
@@ -157,6 +160,9 @@ See the
 
 | Date | Problem | Cause | Fix | Commit |
 |---|---|---|---|---|
+| 2026-11-26 | Battery discharged instead of charging under iOS on a Mac USB-C link (−255 to −1261 mA) | UEFI left `USBIN_CURRENT_LIMIT_CFG_REG` at 500 mA even though the Mac advertised Type-C 3.0 A (`TYPE_C_SNK_STATUS=0x2`), and the observer-only driver never raised ICL | Added HLOS SPMI writes under `hakios_spmi_lock()` in `umi_pm8150b_battery.h` to select ICL from Type-C Rp / APSD, apply `SW_OVERRIDE_HC_MODE`, and rerun AICL; `v12fix`/`v12final` settled at 1700 mA with `+445` to `+733 mA` net battery charge | this commit |
+| 2026-11-25 | Settings Bluetooth list stayed empty and cache failed | `Library` inside the Bluetooth group container returned `EACCES` (`000`, owner `-2`); v6 container rebuild was denied with error 55 | Dropped the denied rebuild, added unlocked read-only container diagnostics plus stock on-demand `ReportCrash`; v9 discovered devices in Settings while isolating the `Library` permission failure | `31726b4` |
+| 2026-11-25 | Status bar battery percent stuck at boot value 80 and paired USB reported no battery | `battery=1` used the loader cache path without direct PM8150B gauge reporting | Added coherent dual-shadow PM8150B fuel gauge reads published straight to `HakiosBattery`; v7 matched Android at 18% and updated live | this commit |
 | 2026-11-07 | Wi-Fi showed as on but found no networks and could not be turned off, in every session since 2026-11-05 | `cbcal_restart_fw` had been set to `false`, so the firmware was not restarted between cold boot calibration (mode 7) and mission mode (mode 0); MHI failed with EIO and ath11k gave up 15 s after its start | `cbcal_restart_fw = true` again: ath11k's power down/up runs UMI's endpoint reset and post-calibration firmware reboot | `2df9ad2` |
 | 2026-11-07 | Compass got no data in an ordinary boot | `slpi_attach=1` was missing from `boot.args`, so the sensor DSP's FastRPC session never started | added to `boot.args` | `93596c5` |
 | 2026-11-07 | A fresh checkout could not build the kernel | `umi_sensor_registry.inc` was included, but its generator was not in the repository | `tools/embed-sensor-registry.py`, run by `build-kernel.sh` | `93596c5` |

@@ -30,8 +30,8 @@
 
 ## 小米 10（UMI，骁龙 865）：移植状态
 
-截至 **2026-11-15**。下面每一项都是在手机上的内存会话里验证的（`fastboot boot` 进内存，不刷写任何分区，重启后手机回到它自己的
-Android）。默认启动参数在 [`devices/xiaomi-mi-10/boot.args`](devices/xiaomi-mi-10/boot.args)；构建和运行方法见
+下面每一项都是在手机上的内存会话里验证的（`fastboot boot` 进内存，不刷写任何分区，重启后手机回到它自己的
+Android）。蜂窝通话与短信最近一次实测在 **2026-11-15**，其余硬件、锁屏、蓝牙与充电验证已更新至 **2026-11-26**。默认启动参数在 [`devices/xiaomi-mi-10/boot.args`](devices/xiaomi-mi-10/boot.args)；构建和运行方法见
 [devices/xiaomi-mi-10/README.md](devices/xiaomi-mi-10/README.md)。
 
 ### 已经可用（真机验证）
@@ -44,7 +44,7 @@ Android）。默认启动参数在 [`devices/xiaomi-mi-10/boot.args`](devices/xi
 | Adreno 650 GPU 渲染（经 Mesa 的 OpenGL ES） | `gpu=1` | 原厂最高频率 587 MHz |
 | AMOLED 亮度调节 | — | DSI DCS `0x51`，配合 backboardd 挂钩 |
 | 扬声器和麦克风 | `adsp=1 adsp_umi=1 sound=4 mic=4` | 经音频 DSP |
-| 电池电量显示、UEFI 充电协议 | `battery=1` | |
+| PM8150B 电量计、电池图标与 SMB5 充电 | `battery=1` | 第七版实机电量显示与安卓同为 18%。2026-11-26 `v12fix`/`v12final` 在 Mac USB-C 3.0 A 口按 Type-C Rp 抬升 ICL 并重跑 AICL，限流由 500 mA 升至 `3000/1700/1700 mA`，电池净电流转正至 `+445`–`+733 mA`、`charging=1`，回退安卓后充电计数实增（未执行 `oem pair-usb` 前验证；墙充与 500 mA 端口切换待复测）。[实机记录](devices/xiaomi-mi-10/README.md#umi-battery-device-test) |
 | 振动 | `umi_haptic=5` | |
 | 手电筒 | `torch=3` | 只用通道 0，最大 125 mA，连续 30 秒或电池 45 °C 自动关闭（[FLASHLIGHT.md](devices/xiaomi-mi-10/FLASHLIGHT.md)） |
 | **Wi-Fi**（QCA6390，PCIe/MHI）：扫描、连接、上网 | `wifi=1` | **2026-11-07 修复**，见下文 |
@@ -58,7 +58,7 @@ Android）。默认启动参数在 [`devices/xiaomi-mi-10/boot.args`](devices/xi
 |---|---|---|
 | 后置主摄（S5KHMX，`cam=5`） | 能看到真实预览，照片能存进相册；源图 3008×2256 RAW10，AK7377 反差对焦在保守、未校准的范围内工作 | 前置摄像头（S5K3T2）和其他后置模组；校准过的对焦；全分辨率照片"保存后再打开"尚未单独确认（[CAMERA.md](devices/xiaomi-mi-10/CAMERA.md)）。`cam=5` 还没有进入已提交的 `boot.args` |
 | Metal（`metal=1`） | 原生缓冲区、命令队列、拷贝/填充已验证；隔离测试中一个 AIR 着色器在 Adreno 650 上正确执行 | 渲染管线和 Metal 合成器：主屏仍然走 OpenGL ES（[METAL.md](devices/xiaomi-mi-10/METAL.md)） |
-| 蓝牙（QCA6390，H4，`umi_bt=1`） | 第九版用户确认设置可搜到设备，手机日志记录了设备发现。 | 部分未配对设备因缓存无法读取而被忽略。关蓝牙仍使服务崩溃，开启后服务重启。配对、音频待验。[实机记录](devices/xiaomi-mi-10/README.md#第九版蓝牙搜索实机记录) |
+| 蓝牙（QCA6390，H4，`umi_bt=1`） | 第九版（`31726b4`）用户确认设置可搜到设备，手机日志记录两次 `Discovered device`。 | 服务以 UID/GID 501 运行，共享容器内 `Library` 权限为 `000`（属主 −2）导致 `EACCES`，部分未配对设备被忽略；关蓝牙仍使服务 `SIGSEGV`（开启后重启）。配对、音频待验。[实机记录](devices/xiaomi-mi-10/README.md#第九版蓝牙搜索实机记录) |
 | 指南针精度 | 表盘会跟着手机转动；平放转一整圈完成硬铁校准 | 传感器 X/Y 轴到手机坐标系的映射还需修正；拿不到 SLPI 融合姿态时，航向按手机平放计算 |
 
 2026-11-17 的原生 USB 临时版已恢复桌面，并在用户点击「信任此电脑」后
@@ -76,6 +76,8 @@ CommCenter 服务入口的诊断作业。
 Mac 复用原有信任记录读到 iOS 16.5 和 `iPhone10,3`，连续采集 60 秒原生系统日志
 （1,449,984 字节、9,023 行）。配对记录逐字节一致，测试后手机已回原厂安卓。
 首次解锁前 USB 掉线的原因仍未查明。[交接对照结果](devices/xiaomi-mi-10/USB-PAIRING.md#handoff-after-first-unlock-2026-11-21)。
+
+2026-11-25，小米 10 的临时镜像恢复了之前为密码和 USB 测试精简的硬件配置。无 SIM 实机已验证彩色锁屏壁纸、原密码解锁、设置中的定位入口和既有 USB 配对。[逐项硬件结果及剩余测试](devices/xiaomi-mi-10/README.md#hardware-usb-regression)
 
 ### 锁屏密码与数据保护
 
@@ -109,6 +111,9 @@ Mac 复用原有信任记录读到 iOS 16.5 和 `iPhone10,3`，连续采集 60 �
 
 | 日期 | 问题 | 原因 | 修复 | 提交 |
 |---|---|---|---|---|
+| 2026-11-26 | iOS 下插在 Mac USB-C 口充电充不进去、净放电（−255 至 −1261 mA） | UEFI 将 SMB5 `USBIN_CURRENT_LIMIT_CFG_REG` 留在 500 mA，即使 Mac 广播 Type-C 3.0 A（`TYPE_C_SNK_STATUS=0x2`），原只读驱动也未抬高 ICL | 在 `umi_pm8150b_battery.h` 增加受 `hakios_spmi_lock()` 保护的 HLOS SPMI 写通道，按 Type-C Rp / APSD 设定 `SW_OVERRIDE_HC_MODE` ICL 并触发 `AICL_CMD_REG` 重跑；`v12fix`/`v12final` 实测 AICL 稳定在 1700 mA，净充电 `+445`–`+733 mA` | 本次提交 |
+| 2026-11-25 | 蓝牙设置搜不到设备且缓存报错 | 第四/六版中 `bluetoothd` 容器 `Library` 权限异常触发 `EACCES`，主动调用容器管理器重建目录被拒（错误码 55） | 移除无效重建请求，改为解锁后以服务身份只读核查容器目录并保留原装按需 `ReportCrash` 作业，第九版设置实机搜到设备；定位 `Library` 属主 −2/模式 000 | `31726b4` |
+| 2026-11-25 | iOS 状态栏电量数字停在开机值 80、配对报告无电池 | `battery=1` 走加载器路径且 `boot.args` 停在固件只读缓存 | 通过 PM8150B 只读双缓冲读取真值直报 `HakiosBattery`，解锁后电量与安卓同为 18% 并随充放电实时更新 | 本次提交 |
 | 2026-11-07 | Wi-Fi 显示为开启，但扫描不到网络、也关不掉；2026-11-05 以后的每个会话都这样 | `cbcal_restart_fw` 被改成了 `false`，固件在冷启动校准（mode 7）和正常工作模式（mode 0）之间没有重启；MHI 报 EIO，ath11k 在启动 15 秒后放弃 | 改回 `cbcal_restart_fw = true`：ath11k 的断电/上电会执行 UMI 的端点重置和校准后固件重启 | `2df9ad2` |
 | 2026-11-07 | 普通启动时指南针没有数据 | `boot.args` 里缺 `slpi_attach=1`，传感器 DSP 的 FastRPC 会话没有启动 | 加入 `boot.args` | `93596c5` |
 | 2026-11-07 | 全新检出的仓库编不过内核 | 代码引用了 `umi_sensor_registry.inc`，但生成它的脚本没有入库 | 新增 `tools/embed-sensor-registry.py`，由 `build-kernel.sh` 调用 | `93596c5` |

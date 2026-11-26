@@ -1,0 +1,72 @@
+--- a/bsd/dev/hakios.battery.c
++++ b/bsd/dev/hakios.battery.c
+@@ -128,8 +128,8 @@
+ 
+ extern void HakiosBatteryReport(const void *state, unsigned size);     /* drivers/power/hakios.battery.cpp */
+ 
+-void
+-hakios_battery_report(const struct hakios_battery_state *b)
++static void
++battery_publish(const struct hakios_battery_state *b, bool from_dsp)
+ {
+ 	/* (rounded in 64 bits: the DSP's value near INT32_MAX plus 50 would overflow an int, and a full battery would read 0%) */
+ 	int percent = (int)(((int64_t)b->percent_hundredths + 50) / 100);
+@@ -138,7 +138,8 @@
+ 	battery_voltage_mv = b->voltage_uv / 1000;
+ 	battery_current_ma = b->current_ua / 1000;
+ 	/* (in 64 bits for the same reason: an overflow here would make a hot battery read as cold) */
+-	battery_temperature_c = (int)(((int64_t)b->temperature_hundredths + 50) / 100);
++	battery_temperature_c = b->temperature_hundredths == -27300 ? -273 :
++	    (int)(((int64_t)b->temperature_hundredths + 50) / 100);
+ 	battery_present = b->present != 0;
+ 	battery_charger_present = b->external != 0;
+ 	battery_charging = b->status == 1;      /* POWER_SUPPLY_STATUS_CHARGING */
+@@ -153,16 +154,46 @@
+ 	if (b->cycles > 0) {
+ 		battery_cycles = b->cycles;
+ 	}
+-	battery_source_dsp = 1;
++	battery_source_dsp = from_dsp;
+ 	battery_updates++;
+ 	HakiosBatteryReport(b, sizeof(*b));
+ }
+ 
++void
++hakios_battery_report(const struct hakios_battery_state *b)
++{
++	battery_publish(b, true);
++}
++
++#include "umi_pm8150b_battery.h"
++
+ static void
+ battery_thread(__unused void *parameter, __unused wait_result_t result)
+ {
++	umi_fg_init();
+ 	for (unsigned tick = 0;; tick++) {
+-		battery_poll();
++		struct hakios_battery_state reading = { .size = sizeof(reading) };
++		struct loader_battery cache;
++		bool firmware_ok = battery_snapshot(&cache) && cache.magic == LOADER_BATTERY_MAGIC &&
++		    cache.version == LOADER_BATTERY_VERSION && cache.size >= sizeof(cache) &&
++		    (cache.flags & LOADER_BATTERY_VALID);
++		if (firmware_ok && umi_fg_sample(&reading)) {
++			reading.present = !!(cache.flags & LOADER_BATTERY_PRESENT);
++			reading.temperature_hundredths = cache.temperature_c >= -40 && cache.temperature_c <= 100
++			    ? cache.temperature_c * 100 : -27300;
++			battery_publish(&reading, false);
++			if (!umi_fg_published || tick % 6 == 0) {
++				umi_smb5_log_input();
++				printf("UMI PM8150B: SOC=%d%% V=%d mV battery current=%d mA USB=%d status=%d\n",
++				    battery_soc_percent, battery_voltage_mv, battery_current_ma, reading.external, reading.status);
++			}
++			umi_fg_published = true;
++		} else if (!umi_fg_published) {
++			battery_poll();
++		} else {
++			battery_failures++;
++			if (tick % 12 == 0) printf("UMI PM8150B: no valid gauge sample\n");
++		}
+ 		if (tick % 12 == 0) {
+ 			printf("battery: SOC=%d%%%s, V=%d mV, I=%d mA, T=%d C, battery=%d charger=%d charging=%d "
+ 			    "action=%d (%llu reads, %llu failed)\n", battery_soc_percent,
