@@ -90,13 +90,15 @@ int main(int argc,char **argv) {
         int status=0,finished=0;
         for(unsigned i=0;i<55&&!stopping;i++){pid_t r=waitpid(child,&status,WNOHANG);if(r==child){finished=1;break;}if(r<0)break;sleep(1);}
         if(!finished){kill(child,SIGKILL);waitpid(child,NULL,0);}
-        if(!finished||!WIFEXITED(status)||WEXITSTATUS(status)||state(&initial)||initial!=1||persisted_matches(keys)!=1)goto failed;
+        if(!finished||!WIFEXITED(status)||WEXITSTATUS(status)||state(&initial)||(initial!=1&&initial!=6)||persisted_matches(keys)!=1)goto failed;
     }
-    report(fresh?"READY fresh isolated Settings test; filesystem encryption OFF":"READY persisted bag loaded LOCKED; filesystem encryption OFF");
+    report(fresh?"READY fresh isolated Settings test; filesystem encryption OFF":
+           initial==6?"READY persisted passwordless bag loaded; filesystem encryption OFF":
+           "READY persisted bag loaded LOCKED; filesystem encryption OFF");
     uint64_t previous=~0ull;int previous_disk=-2;
     while(!stopping) {
         uint64_t flags=~0ull;if(state(&flags))goto failed;
-        int disk=flags==6?0:persisted_matches(keys);
+        int disk=persisted_matches(keys);
         if(flags!=previous||disk!=previous_disk) {
             char status[192];snprintf(status,sizeof(status),"state=%llu persisted_envelope_match=%d stage=%s mode=%04o",flags,disk,
                 flags==6?"absent":disk_stage,disk_mode);report(status);

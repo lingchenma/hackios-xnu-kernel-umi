@@ -4,12 +4,41 @@
  */
 #ifndef UMI_AKS_NATIVE_H
 #define UMI_AKS_NATIVE_H
+#include <kern/clock.h>
 static struct {
     IOLock *lock;
     task_t controller;
     bool enabled, installed, awaitingLoad, firstEventSent;
+    uint32_t failedAttempts;
+    uint64_t backoffDeadlineNs;
     UmiLabBag bag;
 } umi_native;
+static uint64_t umi_native_now_ns(void) {
+    uint64_t abs = 0, ns = 0;
+    clock_get_uptime(&abs);
+    absolutetime_to_nanoseconds(abs, &ns);
+    return ns;
+}
+static uint32_t umi_native_delay_sec(uint32_t failures) {
+    if (failures < 3) return 0;
+    if (failures >= 12) return 300;
+    return 1u << (failures - 3);
+}
+static uint32_t umi_native_backoff_sec(void) {
+    uint64_t now = umi_native_now_ns();
+    if (umi_native.backoffDeadlineNs <= now) return 0;
+    uint64_t rem = (umi_native.backoffDeadlineNs - now + 999999999ULL) / 1000000000ULL;
+    return rem > UINT32_MAX ? UINT32_MAX : (uint32_t)rem;
+}
+static void umi_native_record_failure(void) {
+    if (umi_native.failedAttempts < UINT32_MAX) umi_native.failedAttempts++;
+    uint32_t delay = umi_native_delay_sec(umi_native.failedAttempts);
+    umi_native.backoffDeadlineNs = delay ? umi_native_now_ns() + (uint64_t)delay * 1000000000ULL : 0;
+}
+static void umi_native_clear_failures(void) {
+    umi_native.failedAttempts = 0;
+    umi_native.backoffDeadlineNs = 0;
+}
 static bool umi_native_init(void) {
     umi_native.lock=IOLockAlloc();
     if(!umi_native.lock)return false;
@@ -30,10 +59,13 @@ static UmiLabBag *umi_native_local(UmiAksLab *s,uint64_t handle) {
 static uint32_t umi_native_flags(void) {
     if(!umi_native.enabled)return 6;
     if(!umi_native.installed)return umi_native.awaitingLoad?1:6;
+    if(lab_bag_no_passcode(umi_native.bag.blob,LAB_BAG_SIZE))return 6;
     return (umi_native.bag.unlocked?0:1)|(umi_native.bag.everUnlocked?4:0);
 }
 static size_t umi_native_state(uint8_t der[128]) {
-    if(umi_native.installed)return lab_state_der(&umi_native.bag,der);
+    if(umi_native.installed) {
+        return lab_state_der_ex(&umi_native.bag,umi_native.failedAttempts,umi_native_backoff_sec(),der);
+    }
     size_t n=2;
     n=lab_der_field(der,n,"sb",0);n=lab_der_field(der,n,"sr",0);
     n=lab_der_field(der,n,"ss",umi_native.awaitingLoad?1:6);n=lab_der_field(der,n,"sas",0);
@@ -72,10 +104,19 @@ static bool umi_native_method(UmiAksLab *s,uint32_t sel,IOExternalMethodArgument
             umi_native.awaitingLoad=v[1]==2;umi_native.firstEventSent=false;
             ret=kIOReturnSuccess;goto done;
         }
-        if(!umi_native.enabled||umi_native.controller!=s->owner){ret=kIOReturnNotPrivileged;goto done;}
-        task_deallocate(umi_native.controller);umi_native.controller=NULL;
-        umi_native.enabled=false;umi_native.installed=false;umi_native.awaitingLoad=false;lab_wipe(&umi_native.bag,sizeof(umi_native.bag));
-        ret=kIOReturnSuccess;goto done;
+        if(!umi_native.enabled||umi_native.controller!=s->owner)
+        {
+            ret=kIOReturnNotPrivileged;goto done;
+        }
+        task_deallocate(umi_native.controller);
+        umi_native.controller=NULL;
+        umi_native.enabled=false;
+        umi_native.installed=false;
+        umi_native.awaitingLoad=false;
+        umi_native_clear_failures();
+        lab_wipe(&umi_native.bag,sizeof(umi_native.bag));
+        ret=kIOReturnSuccess;
+        goto done;
     }
     if(!umi_native.enabled){handled=false;goto done;}
     /* Deliberately retain the prior ordinary item-key path. This mode tests
@@ -105,50 +146,89 @@ static bool umi_native_method(UmiAksLab *s,uint32_t sel,IOExternalMethodArgument
     if(v[0]) {
         bag=umi_native_local(s,v[0]);
         if(!bag){ret=kIOReturnNotFound;goto done;}
-    } else if(umi_native.installed)bag=&umi_native.bag;
+    } else if(umi_native.installed)
+    {bag=&umi_native.bag;}
     if(sel==0xf) {
         /* Missing persisted credentials must never become a fresh passwordless bag. */
         if(umi_native.awaitingLoad){ret=kIOReturnNotReady;goto done;}
         if(a->scalarInputCount!=11||!out||a->scalarOutputCount!=1||a->structureInputSize||
-           (v[1]!=0&&v[1]!=4)||v[2]!=0xff||v[7]||v[8]||v[9]||v[10])goto done;
-        /* Stock non-xART keybagd requests two-phase replacement with flag 4.
-         * Both supported forms return a candidate; neither mutates the active bag. */
-        ret=lab_secret(v[5],v[6],newpass);if(ret)goto done;
+           (v[1]!=0&&v[1]!=4)||v[2]!=0xff||v[7]||v[8]||v[9]||v[10]) {
+            IOLog("UMI AKS native: sel=0xf rejected args count=%u flags=%llu mask=%llu ext=%d\n",
+                  a->scalarInputCount,v[1],v[2],!!(v[7]||v[8]||v[9]||v[10]));
+            goto done;
+        }
+        uint64_t oldLen=v[4],newLen=v[6];
+        if(oldLen>LAB_MAX_SECRET||newLen>LAB_MAX_SECRET)goto done;
+        if(newLen){
+            ret=lab_secret(v[5],newLen,newpass);
+            if(ret)goto done;
+        }
         if(bag) {
-            ret=lab_secret(v[3],v[4],oldpass);if(ret)goto done;
-            if(lab_open_bag(bag->blob,LAB_BAG_SIZE,oldpass,v[4],master)){ret=kIOReturnNotPermitted;goto done;}
+            if(lab_bag_no_passcode(bag->blob,LAB_BAG_SIZE)) {
+                if(oldLen){ret=kIOReturnNotPermitted;goto done;}
+                if(!newLen){ret=kIOReturnBadArgument;goto done;}
+                if(lab_open_bag(bag->blob,LAB_BAG_SIZE,NULL,0,master)){ret=kIOReturnError;goto done;}
+            } else {
+                if(!v[0]&&umi_native_backoff_sec()){ret=kIOReturnNotReady;goto done;}
+                if(!oldLen){if(!v[0])umi_native_record_failure();ret=kIOReturnNotPermitted;goto done;}
+                ret=lab_secret(v[3],oldLen,oldpass);if(ret)goto done;
+                if(lab_open_bag(bag->blob,LAB_BAG_SIZE,oldpass,oldLen,master)) {
+                    if(!v[0])umi_native_record_failure();
+                    ret=kIOReturnNotPermitted;goto done;
+                }
+                if(!v[0])umi_native_clear_failures();
+            }
             memcpy(uuid,bag->blob+48,16);
         } else {
-            if(v[0]||v[3]||v[4]){ret=kIOReturnNotPermitted;goto done;}
+            if(v[0]||oldLen){ret=kIOReturnNotPermitted;goto done;}
+            if(!newLen){ret=kIOReturnBadArgument;goto done;}
             lab_random(master,32);lab_random(uuid,16);
         }
         for(unsigned i=0;i<4;i++)if(!s->bags[i].handle){candidate=&s->bags[i];break;}
         if(!candidate||s->sequence>=0xfffe){ret=kIOReturnNoResources;goto done;}
-        if(lab_seal_bag(newpass,v[6],uuid,master,blob)){ret=kIOReturnError;goto done;}
+        if(lab_seal_bag(newLen?newpass:NULL,newLen,uuid,master,blob)){ret=kIOReturnError;goto done;}
         candidate->handle=0x554e0000|++s->sequence;
         candidate->unlocked=candidate->everUnlocked=true;
         memcpy(candidate->blob,blob,sizeof(blob));memcpy(candidate->master,master,32);
         out[0]=candidate->handle;ret=kIOReturnSuccess;
-        IOLog("UMI AKS native: staged password candidate; active bag unchanged\n");goto done;
+        IOLog("UMI AKS native: staged %s candidate; active bag unchanged\n",newLen?"passcode":"passwordless");goto done;
     }
     if(sel==5) {
-        if(a->scalarInputCount!=4||!v[0]||!bag||v[1]||a->structureInputSize||a->scalarOutputCount)goto done;
-        bool unlocked=v[3]!=0;
-        if(unlocked) {
+        if(a->scalarInputCount!=4||!v[0]||!bag||v[1]||a->structureInputSize||a->scalarOutputCount) {
+            IOLog("UMI AKS native: sel=0x5 rejected count=%u h=0x%llx kind=%llu bag=%d\n",
+                  a->scalarInputCount,(unsigned long long)v[0],v[1],bag!=NULL);
+            goto done;
+        }
+        bool noPass=lab_bag_no_passcode(bag->blob,LAB_BAG_SIZE);
+        bool unlocked=noPass?true:(v[3]!=0);
+        if(noPass) {
+            if(v[3]){ret=kIOReturnNotPermitted;goto done;}
+            if(lab_open_bag(bag->blob,LAB_BAG_SIZE,NULL,0,master)){ret=kIOReturnNotPermitted;goto done;}
+        } else if(unlocked) {
             ret=lab_secret(v[2],v[3],newpass);if(ret)goto done;
             if(lab_open_bag(bag->blob,LAB_BAG_SIZE,newpass,v[3],master)){ret=kIOReturnNotPermitted;goto done;}
         } else if(v[2])goto done;
         UmiLabBag replacement={};memcpy(replacement.blob,bag->blob,LAB_BAG_SIZE);
-        replacement.unlocked=replacement.everUnlocked=unlocked;
+        replacement.unlocked=unlocked;
+        replacement.everUnlocked=unlocked;
         if(unlocked)memcpy(replacement.master,master,32);
         lab_wipe(&umi_native.bag,sizeof(umi_native.bag));umi_native.bag=replacement;
-        lab_wipe(&replacement,sizeof(replacement));umi_native.installed=true;umi_native.awaitingLoad=false;ret=kIOReturnSuccess;
-        IOLog("UMI AKS native: installed system candidate; locked=%d\n",!unlocked);goto done;
+        lab_wipe(&replacement,sizeof(replacement));umi_native.installed=true;umi_native.awaitingLoad=false;
+        umi_native_clear_failures();ret=kIOReturnSuccess;
+        IOLog("UMI AKS native: installed system candidate; locked=%d no_pass=%d\n",!unlocked,noPass);goto done;
     }
     if(sel==0x69) {
         /* Verify the installed secret after save/install. This is not an
          * effaceable-storage roll or protection against old serialized bags. */
-        if(a->scalarInputCount!=3||a->structureInputSize||a->scalarOutputCount||!bag)goto done;
+        if(a->scalarInputCount!=3||a->structureInputSize||a->scalarOutputCount||!bag) {
+            IOLog("UMI AKS native: sel=0x69 rejected count=%u bag=%d\n",a->scalarInputCount,bag!=NULL);
+            goto done;
+        }
+        if(lab_bag_no_passcode(bag->blob,LAB_BAG_SIZE)) {
+            if(v[2]){ret=kIOReturnNotPermitted;goto done;}
+            ret=lab_open_bag(bag->blob,LAB_BAG_SIZE,NULL,0,master)?kIOReturnNotPermitted:kIOReturnSuccess;
+            goto done;
+        }
         ret=lab_secret(v[1],v[2],newpass);if(ret)goto done;
         ret=lab_open_bag(bag->blob,LAB_BAG_SIZE,newpass,v[2],master)?kIOReturnNotPermitted:kIOReturnSuccess;
         goto done;
@@ -170,13 +250,23 @@ static bool umi_native_method(UmiAksLab *s,uint32_t sel,IOExternalMethodArgument
     }
     if(sel==8||sel==0x20||sel==0xd) {
         if(a->scalarInputCount!=1||a->structureInputSize||a->scalarOutputCount)goto done;
-        if(bag){lab_wipe(bag->master,32);bag->unlocked=false;}ret=kIOReturnSuccess;goto done;
+        if(bag&&!lab_bag_no_passcode(bag->blob,LAB_BAG_SIZE)){lab_wipe(bag->master,32);bag->unlocked=false;}
+        ret=kIOReturnSuccess;goto done;
     }
     if(sel==9||sel==0xc) {
         if(a->scalarInputCount!=3||a->structureInputSize||a->scalarOutputCount)goto done;
-        if(!bag){ret=umi_native.awaitingLoad?kIOReturnNotReady:(!v[1]&&!v[2])?kIOReturnSuccess:kIOReturnNotPermitted;goto done;}
-        ret=lab_secret(v[1],v[2],newpass);if(ret)goto done;
-        if(lab_open_bag(bag->blob,LAB_BAG_SIZE,newpass,v[2],master)){ret=kIOReturnNotPermitted;goto done;}
+        if(!bag){ret=umi_native.awaitingLoad?kIOReturnNotReady:(!v[2])?kIOReturnSuccess:kIOReturnNotPermitted;goto done;}
+        if(lab_bag_no_passcode(bag->blob,LAB_BAG_SIZE)) {
+            if(v[2]){ret=kIOReturnNotPermitted;goto done;}
+            if(lab_open_bag(bag->blob,LAB_BAG_SIZE,NULL,0,master)){ret=kIOReturnError;goto done;}
+            memcpy(bag->master,master,32);bag->unlocked=bag->everUnlocked=true;ret=kIOReturnSuccess;goto done;
+        }
+        if(umi_native_backoff_sec()){ret=kIOReturnNotReady;goto done;}
+        ret=lab_secret(v[1],v[2],newpass);
+        if(ret||lab_open_bag(bag->blob,LAB_BAG_SIZE,newpass,v[2],master)) {
+            umi_native_record_failure();ret=kIOReturnNotPermitted;goto done;
+        }
+        umi_native_clear_failures();
         memcpy(bag->master,master,32);bag->unlocked=bag->everUnlocked=true;ret=kIOReturnSuccess;goto done;
     }
 done:

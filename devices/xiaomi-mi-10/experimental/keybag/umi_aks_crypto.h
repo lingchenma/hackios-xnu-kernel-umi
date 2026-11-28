@@ -10,7 +10,8 @@
 #include <string.h>
 
 enum { LAB_BAG_SIZE = 136, LAB_BAG_MAC = 104, LAB_ROUNDS = 600000,
-       LAB_MAX_SECRET = 128, LAB_OPT_IN = 0x7e, LAB_MAGIC = 0x554d494c };
+       LAB_MAX_SECRET = 128, LAB_OPT_IN = 0x7e, LAB_MAGIC = 0x554d494c,
+       LAB_VERSION_PASSCODE = 1, LAB_VERSION_NO_PASSCODE = 2 };
 static void lab_wipe(void *p, size_t n) {
     volatile uint8_t *v = (volatile uint8_t *)p;
     while (n--) *v++ = 0;
@@ -80,17 +81,39 @@ static int lab_derive(const uint8_t *pass, size_t len, const uint8_t salt[32],
     lab_wipe(input, sizeof(input)); lab_wipe(u, sizeof(u));
     lab_wipe(t, sizeof(t)); lab_wipe(next, sizeof(next)); return 0;
 }
+static int lab_derive_passwordless(const uint8_t salt[32], uint8_t out[64]) {
+    uint8_t input[58];
+    memcpy(input, "UMI-AKS-NO-PASSCODE-v2", 22);
+    memcpy(input + 22, salt, 32);
+    for (unsigned block = 1; block <= 2; ++block) {
+        lab_put32(input + 54, block);
+        lab_hmac(salt, 32, input, sizeof(input), out + (block - 1) * 32);
+    }
+    lab_wipe(input, sizeof(input));
+    return 0;
+}
+static int lab_bag_no_passcode(const uint8_t *bag, size_t len) {
+    return bag && len == LAB_BAG_SIZE && !memcmp(bag, "UMIAKS01", 8) &&
+        lab_get32(bag + 8) == LAB_VERSION_NO_PASSCODE && lab_get32(bag + 12) == 1;
+}
 static int lab_bag_format(const uint8_t *bag, size_t len) {
-    return len == LAB_BAG_SIZE && !memcmp(bag, "UMIAKS01", 8) &&
-        lab_get32(bag + 8) == 1 && lab_get32(bag + 12) == LAB_ROUNDS;
+    if (!bag || len != LAB_BAG_SIZE || memcmp(bag, "UMIAKS01", 8)) return 0;
+    uint32_t ver = lab_get32(bag + 8), rounds = lab_get32(bag + 12);
+    return (ver == LAB_VERSION_PASSCODE && rounds == LAB_ROUNDS) ||
+        (ver == LAB_VERSION_NO_PASSCODE && rounds == 1);
 }
 static int lab_seal_bag(const uint8_t *pass, size_t len, const uint8_t uuid[16],
                         const uint8_t master[32], uint8_t bag[LAB_BAG_SIZE]) {
     uint8_t derived[64] = {0}; int rc = -1;
+    uint32_t version = len ? LAB_VERSION_PASSCODE : LAB_VERSION_NO_PASSCODE;
+    uint32_t rounds = len ? LAB_ROUNDS : 1;
+    if (len && (!pass || len > LAB_MAX_SECRET)) return -1;
     memset(bag, 0, LAB_BAG_SIZE); memcpy(bag, "UMIAKS01", 8);
-    lab_put32(bag + 8, 1); lab_put32(bag + 12, LAB_ROUNDS);
+    lab_put32(bag + 8, version); lab_put32(bag + 12, rounds);
     memcpy(bag + 48, uuid, 16);
-    if (lab_random(bag + 16, 32) || lab_derive(pass, len, bag + 16, LAB_ROUNDS, derived) ||
+    if (lab_random(bag + 16, 32) ||
+        (len ? lab_derive(pass, len, bag + 16, LAB_ROUNDS, derived)
+             : lab_derive_passwordless(bag + 16, derived)) ||
         lab_wrap(derived, master, 32, bag + 64)) goto done;
     lab_hmac(derived + 32, 32, bag, LAB_BAG_MAC, bag + LAB_BAG_MAC); rc = 0;
 done:
@@ -100,7 +123,12 @@ static int lab_open_bag(const uint8_t *bag, size_t size, const uint8_t *pass, si
                         uint8_t master[32]) {
     uint8_t derived[64] = {0}, tag[32] = {0}; int rc = -1;
     lab_wipe(master, 32);
-    if (!lab_bag_format(bag, size) || lab_derive(pass, len, bag + 16, LAB_ROUNDS, derived)) goto done;
+    if (!lab_bag_format(bag, size)) goto done;
+    if (lab_bag_no_passcode(bag, size)) {
+        if (len || lab_derive_passwordless(bag + 16, derived)) goto done;
+    } else {
+        if (!pass || lab_derive(pass, len, bag + 16, LAB_ROUNDS, derived)) goto done;
+    }
     lab_hmac(derived + 32, 32, bag, LAB_BAG_MAC, tag);
     if (!lab_equal(tag, bag + LAB_BAG_MAC, 32) || lab_unwrap(derived, bag + 64, 40, master)) goto done;
     rc = 0;

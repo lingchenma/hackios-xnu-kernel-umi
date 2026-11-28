@@ -54,6 +54,16 @@ int main(void) {
     assert(!lab_equal(class1, class2, 32));
     assert(!lab_wrap(class1, plain, 64, wrapped));
     assert(lab_unwrap(class2, wrapped, 72, output) && !memcmp(output, zero, 64));
-    puts("PASS: CommonCrypto KW/PBKDF2 cross-check, authenticated envelope, class separation, failure zeroing");
+    uint8_t nopass[LAB_BAG_SIZE];
+    assert(!lab_seal_bag(NULL, 0, plain, key, nopass));
+    assert(lab_bag_format(nopass, sizeof(nopass)) && lab_bag_no_passcode(nopass, sizeof(nopass)));
+    assert(!lab_bag_no_passcode(bag, sizeof(bag)));
+    assert(lab_open_bag(nopass, sizeof(nopass), password, sizeof(password)-1, master));
+    assert(!memcmp(master, zero, 32));
+    assert(!lab_open_bag(nopass, sizeof(nopass), NULL, 0, master) && !memcmp(master, key, 32));
+    assert(lab_open_bag(bag, sizeof(bag), NULL, 0, master) && !memcmp(master, zero, 32));
+    nopass[64] ^= 1;
+    assert(lab_open_bag(nopass, sizeof(nopass), NULL, 0, master) && !memcmp(master, zero, 32));
+    puts("PASS: CommonCrypto KW/PBKDF2 cross-check, authenticated envelope, class separation, passwordless bag, failure zeroing");
     return 0;
 }

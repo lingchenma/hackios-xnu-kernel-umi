@@ -28,16 +28,20 @@ int main(void) {
         }
         n=80;T(!ik_wrap(&s,cls,key,32,wrapped[cls-6],&n)&&n==48);
     }
-    for(unsigned cls=8;cls<=12;cls++){n=80;T(ik_wrap(&s,cls,key,32,out,&n)==ENOTSUP);}
+    for(unsigned cls=8;cls<=11;cls++){n=80;T(ik_wrap(&s,cls,key,32,out,&n)==ENOTSUP);}
+    uint8_t wrapped_p[80];n=80;T(!ik_wrap(&s,12,key,32,wrapped_p,&n)&&n==48);
+    n=80;T(!ik_unwrap(&s,12,wrapped_p,48,out,&n)&&n==32&&!memcmp(key,out,32));
     n=80;T(ik_unwrap(&s,7,wrapped[0],48,out,&n)==EBADMSG);
+    n=80;T(ik_unwrap(&s,12,wrapped[0],48,out,&n)==EBADMSG);
     memcpy(legacy,"HKwr",4);legacy[4]=6;memset(legacy+5,0,3);
     for(unsigned i=0;i<32;i++)legacy[i+8]=key[i]^(uint8_t)(0x5a+37*i);
     n=80;T(ik_unwrap(&s,6,legacy,40,out,&n)==EFTYPE);
     n=80;T(!ik_import_fixture(&s,6,legacy,40,out,&n)&&n==48);
     n=80;T(!ik_unwrap(&s,6,out,48,out,&n)&&n==32&&!memcmp(out,key,32));
     legacy[5]=1;n=80;T(ik_import_fixture(&s,6,legacy,40,out,&n)==EINVAL);legacy[5]=0;
-    ik_lock(&s);T(!s.a_ready&&s.c_ready);for(unsigned i=0;i<32;i++)T(!s.a[i]);
+    ik_lock(&s);T(!s.a_ready&&!s.p_ready&&s.c_ready);for(unsigned i=0;i<32;i++)T(!s.a[i]&&!s.p[i]);
     n=80;T(ik_unwrap(&s,6,wrapped[0],48,out,&n)==EACCES);
+    n=80;T(ik_unwrap(&s,12,wrapped_p,48,out,&n)==EACCES);
     n=80;T(!ik_unwrap(&s,7,wrapped[1],48,out,&n)&&!memcmp(key,out,32));
     legacy[4]=7;n=80;T(ik_import_fixture(&s,7,legacy,40,out,&n)==EACCES);
     T(ik_auth(&s,bag,"wrong",5)==EACCES&&s.c_ready&&!s.a_ready);
@@ -45,9 +49,17 @@ int main(void) {
     ik_clear(&s);n=80;T(ik_unwrap(&s,7,wrapped[1],48,out,&n)==EACCES);
     T(ik_auth(&s,changed,old,strlen(old))==EACCES);T(!ik_auth(&s,changed,next,strlen(next)));
     for(unsigned cls=6;cls<=7;cls++){n=80;T(!ik_unwrap(&s,cls,wrapped[cls-6],48,out,&n)&&n==32&&!memcmp(out,key,32));}
+    n=80;T(!ik_unwrap(&s,12,wrapped_p,48,out,&n)&&n==32&&!memcmp(key,out,32));
+    uint8_t cleared[136];T(!lab_seal_bag(NULL,0,uuid,master,cleared));
+    T(ik_clear_passcode(&s,changed)==EINVAL);
+    T(ik_auth(&s,cleared,"wrong",5)==EACCES&&!s.a_ready&&!s.p_ready);
+    T(!ik_clear_passcode(&s,cleared)&&s.a_ready&&s.c_ready&&!s.p_ready);
+    for(unsigned cls=6;cls<=7;cls++){n=80;T(!ik_unwrap(&s,cls,wrapped[cls-6],48,out,&n)&&n==32&&!memcmp(out,key,32));}
+    n=80;T(ik_unwrap(&s,12,wrapped_p,48,out,&n)==EACCES);
+    n=80;T(ik_wrap(&s,12,key,32,out,&n)==EACCES);
     uuid[0]^=1;T(!lab_seal_bag((const uint8_t*)next,strlen(next),uuid,master,bag));
     T(ik_auth(&s,bag,next,strlen(next))==ESTALE&&!s.a_ready&&!s.c_ready);
     ik_clear(&s);lab_wipe(master,32);lab_wipe(out,80);
-    puts("item keys PASS: classes 6/7, lock/first-unlock lifecycle, rekey, corruption, bounds, explicit legacy fixture conversion");
+    puts("item keys PASS: classes 6/7/12, lock/first-unlock lifecycle, rekey, clear passcode, corruption, bounds, explicit legacy fixture conversion");
     return 0;
 }

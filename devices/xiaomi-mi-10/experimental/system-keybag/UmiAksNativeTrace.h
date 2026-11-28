@@ -8,9 +8,10 @@ static void umi_native_aks_trace(uint32_t sel, const IOExternalMethodArguments *
     if (!(sel==2||sel==3||sel==4||sel==5||sel==6||sel==7||sel==0xc||sel==0xd||
           sel==0xe||sel==0xf||sel==0x11||sel==0x17||sel==0x1f||sel==0x23||sel==0x69)) return;
     char name[32]={0};proc_selfname(name,sizeof(name));
-    if (strcmp(name,"keybagd") && strcmp(name,"lockdownd") && strcmp(name,"profiled")) return;
+    if (strcmp(name,"keybagd") && strcmp(name,"lockdownd") && strcmp(name,"profiled") &&
+        strcmp(name,"Preferences") && strcmp(name,"SpringBoard")) return;
     static volatile SInt32 seen[128];
-    if (OSIncrementAtomic(&seen[sel])>=6) return;
+    if (OSIncrementAtomic(&seen[sel])>=24) return;
     const uint64_t *v=a->scalarInput;
     IOLog("UMI AKS native: caller=%s selector=0x%x scalars=%u/%u structures=%u/%u\n",
           name,sel,a->scalarInputCount,a->scalarOutputCount,a->structureInputSize,a->structureOutputSize);

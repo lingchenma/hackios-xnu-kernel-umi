@@ -14,23 +14,35 @@ static void lab_hmac(const uint8_t *k,size_t kn,const uint8_t *p,size_t n,uint8_
 static int lab_random(uint8_t *p,size_t n) { return CCRandomGenerateBytes(p,n); }
 #include "../keybag/umi_aks_crypto.h"
 void ik_clear(struct item_keys *s) { lab_wipe(s,sizeof(*s)); }
-void ik_lock(struct item_keys *s) { lab_wipe(s->a,32);s->a_ready=0; }
+void ik_lock(struct item_keys *s) { lab_wipe(s->a,32);s->a_ready=0;lab_wipe(s->p,32);s->p_ready=0; }
 int ik_auth(struct item_keys *s,const uint8_t bag[136],const void *secret,size_t n) {
-    uint8_t master[32]={0},a[32]={0},c[32]={0};int e=EACCES;
+    uint8_t master[32]={0},a[32]={0},c[32]={0},p[32]={0};int e=EACCES;
+    int no_pass=lab_bag_no_passcode(bag,136);
     ik_lock(s);
     if(!lab_open_bag(bag,136,secret,n,master)) {
         lab_class_key(master,bag+48,6,a);lab_class_key(master,bag+48,7,c);
+        if(!no_pass)lab_class_key(master,bag+48,12,p);
         /* Replacing the bag is not an implicit migration to another identity. */
         if(s->c_ready&&(!lab_equal(s->uuid,bag+48,16)||!lab_equal(s->c,c,32))) { ik_clear(s);e=ESTALE; }
-        else { memcpy(s->a,a,32);memcpy(s->c,c,32);memcpy(s->uuid,bag+48,16);s->a_ready=s->c_ready=1;e=0; }
+        else {
+            memcpy(s->a,a,32);memcpy(s->c,c,32);memcpy(s->uuid,bag+48,16);
+            s->a_ready=s->c_ready=1;
+            if(!no_pass){memcpy(s->p,p,32);s->p_ready=1;}
+            e=0;
+        }
     }
-    lab_wipe(master,32);lab_wipe(a,32);lab_wipe(c,32);return e;
+    lab_wipe(master,32);lab_wipe(a,32);lab_wipe(c,32);lab_wipe(p,32);return e;
+}
+int ik_clear_passcode(struct item_keys *s,const uint8_t bag[136]) {
+    if(!lab_bag_no_passcode(bag,136))return EINVAL;
+    return ik_auth(s,bag,NULL,0);
 }
 static int kek(struct item_keys *s,unsigned cls,const uint8_t **key) {
-    if(cls!=6&&cls!=7)return ENOTSUP;
+    if(cls!=6&&cls!=7&&cls!=12)return ENOTSUP;
     if(cls==6&&!s->a_ready)return EACCES;
     if(cls==7&&!s->c_ready)return EACCES;
-    *key=cls==6?s->a:s->c;return 0;
+    if(cls==12&&!s->p_ready)return EACCES;
+    *key=cls==6?s->a:cls==7?s->c:s->p;return 0;
 }
 int ik_wrap(struct item_keys *s,unsigned cls,const void *in,size_t n,void *out,size_t *cap) {
     const uint8_t *key=NULL;int e=kek(s,cls,&key);if(e)return e;
