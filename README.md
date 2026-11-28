@@ -34,7 +34,7 @@ Its status follows.
 
 These features were checked in RAM sessions on the phone (`fastboot boot`). A reboot returns
 the phone to Android. The latest cellular call and SMS checks were on **2026-11-15**, and hardware,
-Bluetooth and charging updates are current through **2026-11-26**. The default boot arguments are
+Bluetooth, charging, native USB, and Screen Time updates are current through **2026-11-28**. The default boot arguments are
 [`devices/xiaomi-mi-10/boot.args`](devices/xiaomi-mi-10/boot.args); building and running are described in
 [devices/xiaomi-mi-10/README.md](devices/xiaomi-mi-10/README.md).
 
@@ -43,7 +43,7 @@ Bluetooth and charging updates are current through **2026-11-26**. The default b
 | Area | Boot arguments | Notes |
 |---|---|---|
 | iOS 16.5 user space: lock screen, home screen, stock apps, Simplified Chinese resources | — | layer 2, built from your own IPSW |
-| Settings → Screen Time | — | Opens cleanly on the persistent-data build after preserving `ScreenTimeAgent`'s `LaunchEvents` (`com.apple.notifyd.matching`) on 2026-11-26 (historic usage loads; new usage persistence still fails with `com.apple.siri.context` Code 7). [Earlier repair](devices/xiaomi-mi-10/README.md#screen-time-and-wallpaper-storage) · [Current investigation](devices/xiaomi-mi-10/README.md#hardware-usb-regression) |
+| Settings → Screen Time | — | Opens without hanging (`37cc672`) and persists new usage reports (`3330b49`): on 2026-11-28 `umi-st-v15.img` backfilled 12 reports and recorded incremental `Successfully persisted usage` cycles with zero `com.apple.siri.context` Code 7 errors. [Earlier repair](devices/xiaomi-mi-10/README.md#screen-time-and-wallpaper-storage) · [Current investigation](devices/xiaomi-mi-10/README.md#hardware-usb-regression) |
 | Home screen idle | `cpufreq=1` | The UMI build omits the unsupported Visual Voicemail job. Average XNU CPU load fell from 21.6% to 2.1% in a two-minute test. [Thermal comparison](devices/xiaomi-mi-10/README.md#home-screen-idle-heat) |
 | Touch screen (FTS), multitouch, power and volume keys | `umi_touch=1 umi_keys=1` | |
 | All eight CPU cores at their frequencies | `cpus=8 cpufreq=1` | `bootcpu=7 cpus=7` instead, to fetch live logs over USB |
@@ -160,6 +160,8 @@ See the
 
 | Date | Problem | Cause | Fix | Commit |
 |---|---|---|---|---|
+| 2026-11-28 | Screen Time opened historic data but failed to record new app usage (`Cannot persist usage`) | `coreduetd` recorded events, but `UsageTrackingAgent` -> `Categories` -> `ContextKit` (`ContextService`) failed web-domain categorization with `com.apple.siri.context` Code 7 (`No effective index path` / missing Lucene asset), aborting `STFetchUsageOperation` | Added `umi_usagetracking.m` (`lib/umi-usagetracking.dylib` injected into `UsageTrackingAgent`) to fall back to `Other` (`DH1009`) only when `ContextKit` returns `com.apple.siri.context` or XPC 4099; `umi-st-v15.img` backfilled 12 reports and logged `Successfully persisted usage` with zero Code 7 errors | `3330b49` |
+| 2026-11-28 | Paired native USB (`0x05ac:0x12a8`) dropped intermittently while awake (`0xe00002ed` / hardware link lost) | `usb-diag1` captured `DWC3 GCTL=0x102000` (`DSBLCLKGTNG=0`) before `USB30_PRIM` (`DWC3` + `QSCRATCH`) reverted to POR defaults (`dctl=0xf00000`, `hs=0x10000000`, `ss=0`) at 28 s with `XDCI_POWER_OFF` never called; stable runs had `gctl=0x102001` | Updated `UmiDwc3Xdci.cpp`: cleared `HW_CONTROL` alongside `SW_COLLAPSE` in `gdsc()`, forced `GCTL.DSBLCLKGTNG=1`, and added `usbWatchdogThread` to re-initialize clocks/PHY/PIPE and re-enumerate if an unexpected POR reset occurs; `usb-v14` and `st-v15` each passed 180 s syslog + 90 s idle + 30 s syslog with 0 drops | `b3719be` |
 | 2026-11-26 | Settings → Screen Time hung on persistent-data boots | `mkjobs.py` stripped `LaunchEvents` from `com.apple.ScreenTimeAgent.plist`; when woken before first unlock (`MKBUserUnlockedSinceBoot() == 0`), `ScreenTimeAgent` waited forever for `com.apple.mobile.keybagd.first_unlock`, blocking `STAdminPersistenceController` and `ScreenTimeWidgetExtension` in `CoreData` XPC | Preserved `LaunchEvents.com.apple.notifyd.matching` on `com.apple.ScreenTimeAgent.plist` in `mkjobs.py` and `build-hardware-profile.py`; verified zero stalls in Settings and widget reloads (new usage persistence still hits `com.apple.siri.context` Code 7) | this commit |
 | 2026-11-26 | Battery discharged instead of charging under iOS on a Mac USB-C link (−255 to −1261 mA) | UEFI left `USBIN_CURRENT_LIMIT_CFG_REG` at 500 mA even though the Mac advertised Type-C 3.0 A (`TYPE_C_SNK_STATUS=0x2`), and the observer-only driver never raised ICL | Added HLOS SPMI writes under `hakios_spmi_lock()` in `umi_pm8150b_battery.h` to select ICL from Type-C Rp / APSD, apply `SW_OVERRIDE_HC_MODE`, and rerun AICL; `v12fix`/`v12final` settled at 1700 mA with `+445` to `+733 mA` net battery charge | this commit |
 | 2026-11-25 | Settings Bluetooth list stayed empty and cache failed | `Library` inside the Bluetooth group container returned `EACCES` (`000`, owner `-2`); v6 container rebuild was denied with error 55 | Dropped the denied rebuild, added unlocked read-only container diagnostics plus stock on-demand `ReportCrash`; v9 discovered devices in Settings while isolating the `Library` permission failure | `31726b4` |

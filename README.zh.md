@@ -31,7 +31,7 @@
 ## 小米 10（UMI，骁龙 865）：移植状态
 
 下面每一项都是在手机上的内存会话里验证的（`fastboot boot` 进内存，不刷写任何分区，重启后手机回到它自己的
-Android）。蜂窝通话与短信最近一次实测在 **2026-11-15**，其余硬件、锁屏、蓝牙与充电验证已更新至 **2026-11-26**。默认启动参数在 [`devices/xiaomi-mi-10/boot.args`](devices/xiaomi-mi-10/boot.args)；构建和运行方法见
+Android）。蜂窝通话与短信最近一次实测在 **2026-11-15**，其余硬件、锁屏、蓝牙、充电、原生 USB 与屏幕使用时间更新至 **2026-11-28**。默认启动参数在 [`devices/xiaomi-mi-10/boot.args`](devices/xiaomi-mi-10/boot.args)；构建和运行方法见
 [devices/xiaomi-mi-10/README.md](devices/xiaomi-mi-10/README.md)。
 
 ### 已经可用（真机验证）
@@ -39,6 +39,7 @@ Android）。蜂窝通话与短信最近一次实测在 **2026-11-15**，其余�
 | 功能 | 启动参数 | 说明 |
 |---|---|---|
 | iOS 16.5 用户空间：锁屏、主屏、系统自带应用、简体中文资源 | — | 第 2 层，用你自己的 IPSW 构建 |
+| 设置 → 屏幕使用时间 | — | 打开卡死与新使用记录持久化均已修复（`37cc672`、`3330b49`）：2026-11-28 `umi-st-v15.img` 实机 0 报错回补 12 份历史报告并持续写入 `Successfully persisted usage`。[早期记录](devices/xiaomi-mi-10/README.md#screen-time-and-wallpaper-storage) · [当前排查](devices/xiaomi-mi-10/README.md#hardware-usb-regression) |
 | 触摸屏（FTS）、多点触控、电源键和音量键 | `umi_touch=1 umi_keys=1` | |
 | 全部 8 个 CPU 核心及调频 | `cpus=8 cpufreq=1` | 需要通过 USB 实时取日志时改用 `bootcpu=7 cpus=7` |
 | Adreno 650 GPU 渲染（经 Mesa 的 OpenGL ES） | `gpu=1` | 原厂最高频率 587 MHz |
@@ -111,6 +112,8 @@ Mac 复用原有信任记录读到 iOS 16.5 和 `iPhone10,3`，连续采集 60 �
 
 | 日期 | 问题 | 原因 | 修复 | 提交 |
 |---|---|---|---|---|
+| 2026-11-28 | 「屏幕使用时间」能打开但无法写入新增使用统计（`Cannot persist usage`） | `coreduetd` 已正常记录事件，但 `UsageTrackingAgent` 经 `Categories` 调用 `ContextKit`（`ContextService`）为网页域名分类时因缺少本地 Lucene 索引返回 `com.apple.siri.context` Code 7，导致整次使用报告抓取与落盘中止 | 新增 `umi_usagetracking.m`（注入 `UsageTrackingAgent`），仅当 `ContextKit` 不可用（`com.apple.siri.context` / XPC 4099）时回退为 `Other`（`DH1009`）并清除错误；`umi-st-v15.img` 实机补写 12 份报告并持续落盘 | `3330b49` |
+| 2026-11-28 | 已配对原生 USB（`0x05ac:0x12a8`）亮屏下偶发断连（`0xe00002ed`） | `usb-diag1` 抓到掉线前 `GCTL=0x102000`（`DSBLCLKGTNG=0`），28 秒后在未调用 `XDCI_POWER_OFF` 的情况下 `USB30_PRIM`（`DWC3` 与 `QSCRATCH`）回到上电复位默认值（`dctl=0xf00000`、`hs=0x10000000`、`ss=0`）；稳定轮次均为 `gctl=0x102001` | 在 `UmiDwc3Xdci.cpp` 中清除 `gdsc()` 的 `HW_CONTROL`、强制置位 `GCTL.DSBLCLKGTNG=1`，并加入 `usbWatchdogThread` 在检测到异常上电复位时自动重配时钟/PHY/PIPE 并重新枚举；`usb-v14` 与 `st-v15` 两轮均通过 180s 日志 + 90s 空闲 + 30s 复测（0 断连） | `b3719be` |
 | 2026-11-26 | 持久数据卷上「设置 → 屏幕使用时间」打开卡死 | `mkjobs.py` 清除了 `com.apple.ScreenTimeAgent.plist` 的 `LaunchEvents`；在首次解锁前被唤醒时（`MKBUserUnlockedSinceBoot() == 0`），`ScreenTimeAgent` 永远等不到 `com.apple.mobile.keybagd.first_unlock`，导致 `STAdminPersistenceController` 与小组件在 `CoreData` XPC 同步调用中死等 | 在 `mkjobs.py` 与 `build-hardware-profile.py` 中为 `com.apple.ScreenTimeAgent.plist` 保留 `LaunchEvents.com.apple.notifyd.matching`；实机验证「屏幕使用时间」与小组件均 0 卡顿打开并加载历史记录（新增使用记录持久化仍报 `com.apple.siri.context` Code 7 待修） | 本次提交 |
 | 2026-11-26 | iOS 下插在 Mac USB-C 口充电充不进去、净放电（−255 至 −1261 mA） | UEFI 将 SMB5 `USBIN_CURRENT_LIMIT_CFG_REG` 留在 500 mA，即使 Mac 广播 Type-C 3.0 A（`TYPE_C_SNK_STATUS=0x2`），原只读驱动也未抬高 ICL | 在 `umi_pm8150b_battery.h` 增加受 `hakios_spmi_lock()` 保护的 HLOS SPMI 写通道，按 Type-C Rp / APSD 设定 `SW_OVERRIDE_HC_MODE` ICL 并触发 `AICL_CMD_REG` 重跑；`v12fix`/`v12final` 实测 AICL 稳定在 1700 mA，净充电 `+445`–`+733 mA` | 本次提交 |
 | 2026-11-25 | 蓝牙设置搜不到设备且缓存报错 | 第四/六版中 `bluetoothd` 容器 `Library` 权限异常触发 `EACCES`，主动调用容器管理器重建目录被拒（错误码 55） | 移除无效重建请求，改为解锁后以服务身份只读核查容器目录并保留原装按需 `ReportCrash` 作业，第九版设置实机搜到设备；定位 `Library` 属主 −2/模式 000 | `31726b4` |
