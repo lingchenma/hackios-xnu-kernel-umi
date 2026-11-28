@@ -26,6 +26,7 @@ constexpr uint32_t kIrq = 133 + 32, kSid = 0x0, kVmid = 0xfc;
 uint32_t gOptions;
 struct Region {IOMemoryMap *map; volatile uint32_t *va;};
 Region gGcc, gScratch, gPhy, gWindow;
+volatile bool gPowerOn, gQuiescing;
 
 void stage(int value) {umi_dwc3_stats[0] = (uint32_t)value; char line[60]; snprintf(line, sizeof(line), "UMI native USB: stage %d\n", value); loader_log_line(line);}
 bool mapRegion(Region &r, uint64_t pa, uint64_t bytes) {
@@ -45,10 +46,10 @@ bool waitBits(volatile uint32_t *reg, uint32_t mask, uint32_t value, unsigned ms
     return (*reg & mask) == value;
 }
 void rmw(volatile uint32_t *reg, uint32_t clear, uint32_t set) {*reg = (*reg & ~clear) | set; barrier();}
-// gcc-sm8250.c usb30_prim_gdsc: SW_COLLAPSE off, then PWR_ON.
+// gcc-sm8250.c usb30_prim_gdsc: SW_COLLAPSE and HW_CONTROL off, then PWR_ON.
 bool gdsc(uint32_t offset) {
     volatile uint32_t *reg = gGcc.va + offset / 4;
-    rmw(reg, 1u, 0);
+    rmw(reg, 3u, 0);
     const bool ok = waitBits(reg, 0x80000000u, 0x80000000u, 100);
     umi_dwc3_stats[5] = *reg;
     return ok;
@@ -295,11 +296,13 @@ public:
     IOReturn XDCI_POWER_ON() override {
         umi_dwc3_stats[12] = umi_dwc3_stats[12] + 1;
         vbusOverride(true);
+        gPowerOn = true;
         umi_dwc3_stats[15] = read(0x70c);
         return kIOReturnSuccess;
     }
     IOReturn XDCI_POWER_OFF() override {
         umi_dwc3_stats[13] = umi_dwc3_stats[13] + 1;
+        gPowerOn = false;
         vbusOverride(false);
         return kIOReturnSuccess;
     }
@@ -313,10 +316,11 @@ public:
         umi_dwc3_stats[14] = (uint32_t)result;
         if (result != kIOReturnSuccess) return result;
         uint32_t *f = parameters();
-        // dwc3_core_setup_global_control keeps the power down scale the hardware resets to.
+        // dwc3_core_setup_global_control keeps the power down scale the hardware resets to, and disables internal core clock gating
+        // (DSBLCLKGTNG) alongside device mode so UTMI/AXI gating cannot stall or reset the controller.
         const uint32_t gctl = read(0x110);
         f[1] = gctl >> 19;
-        write(0x110, (gctl & ~(3u << 12)) | 2u << 12);
+        write(0x110, (gctl & ~(3u << 12)) | (2u << 12) | 1u);
         // dwc3_gadget_setup_nump: RAM2 bytes less 24 for the event overhead and 16 per setup, in 1 KiB packets, at most 16.
         const uint32_t hw0 = read(0x140), hw6 = read(0x158), hw7 = read(0x15c);
         const uint32_t mdwidth = ((hw0 >> 8) & 0xffu) | ((hw6 >> 8) & 3u) << 8;
@@ -341,6 +345,58 @@ OSDefineMetaClassAndStructors(QcomDwc3Xdci, AppleUSBXDCI)
 
 namespace {
 QcomDwc3Xdci *gController;
+
+void finishPhyAndPipeClock() {
+    phyInit();
+    IOSleep(2);
+    selectPipeClock(true);
+}
+
+void usbWatchdogThread(void *, wait_result_t) {
+    unsigned faultStreak = 0;
+    while (!gQuiescing) {
+        IOSleep(250);
+        if (gQuiescing || !gPowerOn || !gController || !gWindow.va || !gScratch.va) {
+            faultStreak = 0;
+            continue;
+        }
+        const uint32_t dctl = gWindow.va[0x704 / 4];
+        const uint32_t gusb2 = gWindow.va[0x200 / 4];
+        const uint32_t hs = gScratch.va[0x10 / 4];
+        const uint32_t ss = gScratch.va[0x30 / 4];
+        const bool porLost = (hs & (1u << 20)) == 0 || (ss & (1u << 24)) == 0 ||
+                             (gusb2 & (1u << 8)) != 0 || (dctl & (1u << 31)) == 0;
+        if (!porLost) {
+            faultStreak = 0;
+            continue;
+        }
+        if (++faultStreak < 2) continue;
+        faultStreak = 0;
+        if (gQuiescing || !gPowerOn) continue;
+        char line[192];
+        snprintf(line, sizeof(line),
+            "UMI native USB: unexpected reset dctl=0x%x dsts=0x%x gctl=0x%x gusb2=0x%x hs=0x%x ss=0x%x; recovering\n",
+            dctl, gWindow.va[0x70c / 4], gWindow.va[0x110 / 4], gusb2, hs, ss);
+        IOLog("%s", line);
+        loader_log_line(line);
+        gController->cable(false);
+        IOSleep(50);
+        if (gQuiescing) break;
+        const bool clkOk = gdsc(0xf004) && clocksAndResets();
+        if (clkOk) finishPhyAndPipeClock();
+        const IOReturn onRes = gController->cable(true);
+        umi_dwc3_stats[21] = umi_dwc3_stats[21] + 1;
+        IOSleep(500);
+        snprintf(line, sizeof(line),
+            "UMI native USB: recovery #%u clk=%d cable=0x%x hs=0x%x dctl=0x%x gctl=0x%x\n",
+            umi_dwc3_stats[21], clkOk ? 1 : 0, (uint32_t)onRes,
+            gScratch.va[0x10 / 4], gWindow.va[0x704 / 4], gWindow.va[0x110 / 4]);
+        IOLog("%s", line);
+        loader_log_line(line);
+    }
+    thread_terminate(current_thread());
+}
+
 bool bringUp() {
     stage(1);
     if (!mapRegion(gGcc, kGcc, 0x1f0000) || !mapRegion(gPhy, kPhy, 0x1000) || !mapRegion(gScratch, kQscratch & ~0xfffull, 0x1000)) {
@@ -355,9 +411,7 @@ bool bringUp() {
     if (gOptions & 8) umi_dwc3_stats[7] = 0xffffffffu;
     else if (!smmuIdentity()) {stage(-5); return false;}
     stage(7);
-    phyInit();
-    IOSleep(2);
-    selectPipeClock(true);
+    finishPhyAndPipeClock();
     stage(8);
     if (!mapRegion(gWindow, kAppleWindow, 0x1000)) {stage(-8); return false;}
     const uint32_t id = gWindow.va[0x120 / 4];
@@ -409,6 +463,10 @@ extern "C" void umi_dwc3_publish(void) {
         umi_dwc3_stats[44] = 1;
         umi_dwc3_stats[20] = (uint32_t)controller->cable(true);
         IOLog("UMI native USB: power state request 0x%x\n", umi_dwc3_stats[20]);
+        thread_t watchdog = nullptr;
+        if (kernel_thread_start(usbWatchdogThread, nullptr, &watchdog) == KERN_SUCCESS && watchdog) {
+            thread_deallocate(watchdog);
+        }
         stage(12);
     } while (false);
 }
@@ -416,6 +474,8 @@ extern "C" void umi_dwc3_publish(void) {
 
 extern "C" void umi_dwc3_quiesce(void)
 {
+    gQuiescing = true;
+    gPowerOn = false;
     if (gWindow.va) {
         maskLine(true);
         rmw(gWindow.va + 0x704 / 4, 1u << 31, 0);
