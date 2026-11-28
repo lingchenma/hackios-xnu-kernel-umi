@@ -4,6 +4,7 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <os/log.h>
 #include <sys/sysctl.h>
 #include <sys/umi_sdx55_cell_status.h>
 
@@ -54,8 +55,25 @@
 - (void)setTotalActiveContexts:(unsigned)active;
 @end
 
+@interface CTRegistrationDisplayStatus : NSObject <NSCopying>
+- (void)setRegistrationDisplayStatus:(NSString *)status;
+- (void)setIsInHomeCountry:(BOOL)inHome;
+- (void)setChangedDueToSimRemoval:(BOOL)changed;
+- (void)setIsRegistrationForcedHome:(BOOL)forced;
+@end
+
+@interface CTSignalStrengthInfo : NSObject <NSCopying>
+- (void)setBars:(NSNumber *)bars;
+- (void)setDisplayBars:(NSNumber *)bars;
+- (void)setMaxDisplayBars:(NSNumber *)maxBars;
+@end
+
 extern NSString *const kCTSIMSupportSIMStatusReady;
 extern NSString *const kCTSIMSupportSIMStatusInserted;
+extern NSString *const kCTSIMSupportSIMStatusNotInserted;
+extern NSString *const kCTRegistrationStatusNotRegistered;
+extern NSString *const kCTRegistrationStatusRegisteredHome;
+extern NSString *const kCTRegistrationStatusSearching;
 
 enum {
     /* iPhone10,3 presents one telephony line. UIM chooses its physical card. */
@@ -68,12 +86,28 @@ enum {
 typedef void (^Result)(id value, NSError *error);
 typedef void (*ContextMethod)(id self, SEL name, id context, Result result);
 
-static BOOL read_cell(struct umi_sdx55_cell_snapshot *cell)
+static BOOL read_cell_raw(struct umi_sdx55_cell_snapshot *cell)
 {
     size_t length = sizeof(*cell);
-    if (sysctlbyname(UMI_SDX55_CELL_SYSCTL, cell, &length, NULL, 0) ||
-        length != sizeof(*cell) || cell->size != length || cell->version != UMI_SDX55_CELL_VERSION ||
-        !cell->active || !(cell->valid & UMI_CELL_UIM)) return NO;
+    return !sysctlbyname(UMI_SDX55_CELL_SYSCTL, cell, &length, NULL, 0) &&
+        length == sizeof(*cell) && cell->size == length && cell->version == UMI_SDX55_CELL_VERSION &&
+        cell->active && (cell->valid & UMI_CELL_UIM);
+}
+
+static BOOL sim_known_absent(struct umi_sdx55_cell_snapshot *cell)
+{
+    return read_cell_raw(cell) && !cell->present_mask;
+}
+
+static BOOL matches_primary_context(id context)
+{
+    Class cls = NSClassFromString(@"CTXPCServiceSubscriptionContext");
+    return !context || ([context isKindOfClass:cls] && [context slotID] == logicalSlot);
+}
+
+static BOOL read_cell(struct umi_sdx55_cell_snapshot *cell)
+{
+    if (!read_cell_raw(cell)) return NO;
     /* A single native line is selectable only with an unambiguous physical card. */
     return cell->present_mask && !(cell->present_mask & (cell->present_mask - 1));
 }
@@ -115,6 +149,15 @@ static BOOL maps_line(id context, struct umi_sdx55_cell_snapshot *cell)
 static CTXPCServiceSubscriptionContext *subscription(id existing)
 {
     struct umi_sdx55_cell_snapshot cell;
+    if (sim_known_absent(&cell)) {
+        CTXPCServiceSubscriptionContext *context = [existing copy];
+        if (!context) context = [NSClassFromString(@"CTXPCServiceSubscriptionContext") contextWithSlot:logicalSlot];
+        [context setIsSimPresent:NO];
+        [context setIsSimGood:NO];
+        [context setUserDefaultVoice:@NO];
+        [context setUserDataPreferred:@NO];
+        return context;
+    }
     if (!read_cell(&cell)) return nil;
     CTXPCServiceSubscriptionContext *context = [existing copy];
     if (!context) context = [NSClassFromString(@"CTXPCServiceSubscriptionContext") contextWithSlot:logicalSlot];
@@ -136,9 +179,14 @@ static NSArray *reported_subscriptions(NSArray *existing)
     return context ? @[context] : existing;
 }
 
+static id __weak cc_server;
+static BOOL cc_last_valid;
+static struct umi_sdx55_cell_snapshot cc_last_cell;
+
 static id (*original_info)(id, SEL);
 static id report_info(id self, SEL name)
 {
+    cc_server = self;
     CTXPCServiceSubscriptionInfo *stock = original_info(self, name);
     if (stock && ![stock isKindOfClass:NSClassFromString(@"CTXPCServiceSubscriptionInfo")]) return stock;
     NSArray *existing = [stock subscriptions];
@@ -153,10 +201,19 @@ static id report_info(id self, SEL name)
 static id (*original_active)(id, SEL);
 static id report_active(id self, SEL name)
 {
+    cc_server = self;
     CTXPCContexts *stock = original_active(self, name);
     struct umi_sdx55_cell_snapshot cell;
     Class cls = NSClassFromString(@"CTXPCContexts");
-    if ((stock && ![stock isKindOfClass:cls]) || !read_cell(&cell) || !cell.ready_mask) return stock;
+    if (stock && ![stock isKindOfClass:cls]) return stock;
+    if (sim_known_absent(&cell)) {
+        CTXPCContexts *value = [stock copy] ?: [cls new];
+        [value setSubscriptions:@[]];
+        [value setDataPreferred:nil];
+        [value setVoicePreferred:nil];
+        return value;
+    }
+    if (!read_cell(&cell) || !cell.ready_mask) return stock;
     NSArray *existing = [stock subscriptions];
     if (existing.count) return stock;
     CTXPCServiceSubscriptionContext *service =
@@ -183,8 +240,63 @@ static void report_sim(id self, SEL name, id context, Result result)
     if (!result) { original_sim(self, name, context, result); return; }
     original_sim(self, name, context, ^(id value, NSError *error) {
         struct umi_sdx55_cell_snapshot cell;
-        if (!error && maps_line(context, &cell)) {
+        if (sim_known_absent(&cell) && matches_primary_context(context)) {
+            value = kCTSIMSupportSIMStatusNotInserted;
+            error = nil;
+        } else if (!error && maps_line(context, &cell)) {
             value = cell.ready_mask ? kCTSIMSupportSIMStatusReady : kCTSIMSupportSIMStatusInserted;
+        }
+        result(value, error);
+    });
+}
+
+static ContextMethod original_reg_display;
+static void report_reg_display(id self, SEL name, id context, Result result)
+{
+    if (!result) { original_reg_display(self, name, context, result); return; }
+    original_reg_display(self, name, context, ^(id value, NSError *error) {
+        struct umi_sdx55_cell_snapshot cell;
+        struct umi_sdx55_radio_snapshot radio;
+        Class cls = NSClassFromString(@"CTRegistrationDisplayStatus");
+        if (sim_known_absent(&cell) && matches_primary_context(context) && cls) {
+            CTRegistrationDisplayStatus *status =
+                ([value isKindOfClass:cls] ? [value copy] : nil) ?: [cls new];
+            [status setRegistrationDisplayStatus:kCTRegistrationStatusNotRegistered];
+            [status setIsInHomeCountry:NO];
+            [status setIsRegistrationForcedHome:NO];
+            [status setChangedDueToSimRemoval:NO];
+            value = status;
+            error = nil;
+        } else if (!error && maps_line(context, &cell) && cls) {
+            CTRegistrationDisplayStatus *status =
+                ([value isKindOfClass:cls] ? [value copy] : nil) ?: [cls new];
+            if (cell.nas_subscription && read_radio(&radio) && radio.rat) {
+                [status setRegistrationDisplayStatus:kCTRegistrationStatusRegisteredHome];
+                [status setIsInHomeCountry:YES];
+            } else {
+                [status setRegistrationDisplayStatus:kCTRegistrationStatusSearching];
+                [status setIsInHomeCountry:NO];
+            }
+            value = status;
+        }
+        result(value, error);
+    });
+}
+
+static ContextMethod original_signal;
+static void report_signal(id self, SEL name, id context, Result result)
+{
+    if (!result) { original_signal(self, name, context, result); return; }
+    original_signal(self, name, context, ^(id value, NSError *error) {
+        struct umi_sdx55_cell_snapshot cell;
+        Class cls = NSClassFromString(@"CTSignalStrengthInfo");
+        if (sim_known_absent(&cell) && matches_primary_context(context) && cls) {
+            CTSignalStrengthInfo *info = ([value isKindOfClass:cls] ? [value copy] : nil) ?: [cls new];
+            [info setBars:@0];
+            [info setDisplayBars:@0];
+            [info setMaxDisplayBars:@4];
+            value = info;
+            error = nil;
         }
         result(value, error);
     });
@@ -200,7 +312,10 @@ static void report_operator(id self, SEL name, id context, Result result)
     original(self, name, context, ^(id value, NSError *error) {
         struct umi_sdx55_cell_snapshot cell;
         struct umi_sdx55_radio_snapshot radio;
-        if (!error && maps_line(context, &cell) && cell.nas_subscription && read_radio(&radio) && radio.rat) {
+        if (sim_known_absent(&cell) && matches_primary_context(context)) {
+            value = nil;
+            error = nil;
+        } else if (!error && maps_line(context, &cell) && cell.nas_subscription && read_radio(&radio) && radio.rat) {
             NSString *network = [[NSString alloc] initWithBytes:radio.operator_name
                 length:strnlen(radio.operator_name, sizeof(radio.operator_name)) encoding:NSUTF8StringEncoding];
             if (network.length) value = network;
@@ -216,7 +331,17 @@ static void report_data(id self, SEL name, id context, Result result)
     original_data(self, name, context, ^(id value, NSError *error) {
         struct umi_sdx55_cell_snapshot cell;
         struct umi_sdx55_radio_snapshot radio;
-        if (!error && [value isKindOfClass:NSClassFromString(@"CTDataStatus")] &&
+        Class cls = NSClassFromString(@"CTDataStatus");
+        if (sim_known_absent(&cell) && matches_primary_context(context) && cls) {
+            CTDataStatus *status = ([value isKindOfClass:cls] ? [value copy] : nil) ?: [cls new];
+            [status setAttached:NO];
+            [status setDataSim:NO];
+            [status setCellularDataPossible:NO];
+            [status setActiveContexts:0];
+            [status setTotalActiveContexts:0];
+            value = status;
+            error = nil;
+        } else if (!error && [value isKindOfClass:cls] &&
             maps_line(context, &cell) && read_radio(&radio)) {
             CTDataStatus *status = [value copy];
             BOOL live = has_internet_bearer(cell, radio);
@@ -241,7 +366,19 @@ static void report_connection(id self, SEL name, id context, int type, Result re
     original_connection(self, name, context, type, ^(id value, NSError *error) {
         struct umi_sdx55_cell_snapshot cell;
         struct umi_sdx55_radio_snapshot radio;
-        if (!error && [value isKindOfClass:NSClassFromString(@"CTDataConnectionStatus")] &&
+        Class cls = NSClassFromString(@"CTDataConnectionStatus");
+        if (sim_known_absent(&cell) && matches_primary_context(context) && cls) {
+            CTDataConnectionStatus *status = ([value isKindOfClass:cls] ? [value copy] : nil) ?: [cls new];
+            [status setPdp:@(internetContext)];
+            [status setInterfaceName:nil];
+            [status setApnName:nil];
+            [status setState:0];
+            [status setIpFamily:0];
+            [status setSuspended:NO];
+            [status setPublicNetAllowed:NO];
+            value = status;
+            error = nil;
+        } else if (!error && [value isKindOfClass:cls] &&
             maps_line(context, &cell) && read_radio(&radio) && has_internet_bearer(cell, radio)) {
             CTDataConnectionStatus *status = [value copy];
             [status setPdp:@(internetContext)];
@@ -257,6 +394,38 @@ static void report_connection(id self, SEL name, id context, int type, Result re
     });
 }
 
+@interface NSObject (UMICTXPCServerNotify)
+- (void)subscriptionInfoDidChange;
+- (void)activeSubscriptionsDidChange;
+@end
+
+static void start_cell_watcher(void)
+{
+    static dispatch_source_t timer;
+    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+        dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0));
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_SEC / 4);
+    dispatch_source_set_event_handler(timer, ^{
+        struct umi_sdx55_cell_snapshot cell = {0};
+        BOOL valid = read_cell_raw(&cell);
+        if (!valid) return;
+        if (cc_last_valid && cc_last_cell.present_mask == cell.present_mask &&
+            cc_last_cell.ready_mask == cell.ready_mask &&
+            cc_last_cell.nas_subscription == cell.nas_subscription &&
+            cc_last_cell.wds_subscription == cell.wds_subscription) return;
+        cc_last_valid = YES;
+        cc_last_cell = cell;
+        id srv = cc_server;
+        os_log(OS_LOG_DEFAULT, "UMI CC state: cell transition active=%u valid=0x%x present=0x%x ready=0x%x srv=%{public}@",
+            cell.active, cell.valid, cell.present_mask, cell.ready_mask, srv ? @"yes" : @"no");
+        if (srv) {
+            if ([srv respondsToSelector:@selector(subscriptionInfoDidChange)]) [srv subscriptionInfoDidChange];
+            if ([srv respondsToSelector:@selector(activeSubscriptionsDidChange)]) [srv activeSubscriptionsDidChange];
+        }
+    });
+    dispatch_resume(timer);
+}
+
 void umi_commcenter_install_state_bridge(void)
 {
     Class server = NSClassFromString(@"CTXPCServer");
@@ -270,6 +439,8 @@ void umi_commcenter_install_state_bridge(void)
         {server, "subscriptionInfo", "@16@0:8", (IMP)report_info, (IMP *)&original_info},
         {server, "activeSubscriptions", "@16@0:8", (IMP)report_active, (IMP *)&original_active},
         {client, "getSIMStatus:completion:", "v32@0:8@16@?24", (IMP)report_sim, (IMP *)&original_sim},
+        {client, "copyRegistrationDisplayStatus:completion:", "v32@0:8@16@?24", (IMP)report_reg_display, (IMP *)&original_reg_display},
+        {client, "getSignalStrengthInfo:completion:", "v32@0:8@16@?24", (IMP)report_signal, (IMP *)&original_signal},
         {client, "copyOperatorName:completion:", "v32@0:8@16@?24", (IMP)report_operator, (IMP *)&original_operator},
         {client, "copyLocalizedOperatorName:completion:", "v32@0:8@16@?24", (IMP)report_operator, (IMP *)&original_localized_operator},
         {client, "copyAbbreviatedOperatorName:completion:", "v32@0:8@16@?24", (IMP)report_operator, (IMP *)&original_short_operator},
@@ -280,6 +451,7 @@ void umi_commcenter_install_state_bridge(void)
     for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
         methods[i] = class_getInstanceMethod(hooks[i].cls, sel_registerName(hooks[i].name));
         if (!methods[i] || strcmp(method_getTypeEncoding(methods[i]), hooks[i].encoding)) {
+            os_log_error(OS_LOG_DEFAULT, "UMI CC state: 20F66 method mismatch %{public}s", hooks[i].name);
             fprintf(stderr, "UMI CC state: 20F66 method mismatch %s\n", hooks[i].name);
             return;
         }
@@ -287,5 +459,7 @@ void umi_commcenter_install_state_bridge(void)
     for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
         *hooks[i].original = method_setImplementation(methods[i], hooks[i].replacement);
     }
+    start_cell_watcher();
+    os_log(OS_LOG_DEFAULT, "UMI CC state: SDX55 subscription and Internet PDP queries installed");
     fprintf(stderr, "UMI CC state: SDX55 subscription and Internet PDP queries installed\n");
 }

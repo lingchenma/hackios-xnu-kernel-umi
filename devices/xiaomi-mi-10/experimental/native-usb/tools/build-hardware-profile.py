@@ -215,6 +215,34 @@ def make_helper(full, paired, tmp, check_tools, sdk, crash_reports=False, inspec
                     '-install_name', '/redwood/' + usagetracking,
                     sources / 'umi_usagetracking.m', '-o', dest / usagetracking], check=True)
     records[usagetracking] = (f'100755\t0\t0\t{usagetracking}', dest, stat.S_IFREG | 0o755, [])
+    passcode_ui = 'bin/umi-passcode-ui'
+    require(passcode_ui in records, 'missing archived umi-passcode-ui')
+    subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-arch', 'arm64',
+                    '-miphoneos-version-min=16.5', '-isysroot', sdk, '-O2', '-Wall', '-Wextra', '-Werror',
+                    '-Wno-deprecated-declarations', '-framework', 'IOKit', '-framework', 'CoreFoundation',
+                    DEVICE / 'experimental/system-keybag/ui-controller.c', '-o', dest / passcode_ui], check=True)
+    subprocess.run(['codesign', '--force', '--sign', '-', dest / passcode_ui], check=True)
+    gps_ui = 'lib/umi-gps-ui.dylib'
+    require(gps_ui in records, 'missing archived umi-gps-ui')
+    subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64-apple-ios16.5',
+                    '-isysroot', sdk, '-O2', '-Wall', '-Wextra', '-Werror', '-dynamiclib', '-fobjc-arc',
+                    '-install_name', '/redwood/' + gps_ui,
+                    '-I', DEVICE / 'overlays/xnu/files/bsd', '-F', sdk / 'System/Library/PrivateFrameworks',
+                    '-framework', 'CallKit', '-framework', 'FrontBoardServices',
+                    '-framework', 'CoreFoundation', '-framework', 'Foundation', '-framework', 'UIKit', '-lobjc',
+                    sources / 'umi_cell_settings.m', sources / 'umi_voice_phone.m',
+                    sources / 'umi_voice_system.m', sources / 'umi_gps_settings.c',
+                    '-o', dest / gps_ui], check=True)
+    commcenter_boot = 'lib/umi-commcenter-boot.dylib'
+    require(commcenter_boot in records, 'missing archived umi-commcenter-boot')
+    subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64-apple-ios16.5',
+                    '-isysroot', sdk, '-O1', '-Wall', '-Wextra', '-Werror', '-dynamiclib', '-fobjc-arc',
+                    '-install_name', '/redwood/' + commcenter_boot,
+                    '-I', DEVICE / 'overlays/xnu/files/bsd',
+                    '-framework', 'CoreFoundation', '-framework', 'Foundation',
+                    '-framework', 'CoreTelephony', '-framework', 'IOKit',
+                    sources / 'umi_commcenter_boot.c', sources / 'umi_commcenter_state.m',
+                    '-o', dest / commcenter_boot], check=True)
     inject_conf = dest / 'etc/inject.conf'
     inject_text = inject_conf.read_text()
     inject_line = f'/redwood/{usagetracking} UsageTrackingAgent\n'

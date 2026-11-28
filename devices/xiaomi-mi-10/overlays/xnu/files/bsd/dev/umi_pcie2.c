@@ -2849,6 +2849,43 @@ sdx55_run_data_call(struct umi_mhi *host, unsigned seconds)
 	sdx55_data_state(UMI_DATA_CONNECTING);
 	int ready = sdx55_wait_registration(host, &routes, &provisioned);
 	if (!ready && !sdx55_data_routes_current(&routes)) ready = ENXIO;
+	while ((ready == ENODEV || ready == ETIMEDOUT) && seconds == 0 && !sdx55_stop_requested()) {
+		lck_mtx_lock(&cell_status_lock);
+		uint8_t present_mask = cell_view.present_mask;
+		lck_mtx_unlock(&cell_status_lock);
+		if (present_mask) break;
+		/* Keep cell_view active and CommCenter attached across empty-SIM interactive boots. */
+		sdx55_data_state(UMI_DATA_OFF);
+		hakios_tl("UMI SDX55: no SIM present; keeping cellular snapshot active until shutdown or card insert\n");
+		bool saw_card = false;
+		uint64_t next_uim = 0;
+		while (!sdx55_stop_requested()) {
+			if (!sdx55_data_routes_current(&routes) || !sdx55_cell_endpoint_current(&nas)) {
+				ready = ENXIO;
+				break;
+			}
+			if (mach_absolute_time() >= next_uim) {
+				int uim_err = sdx55_read_cell_service(host, &sdx55_services[CELL_UIM]);
+				if (!uim_err && sdx55_query.cell.present_cards) {
+					saw_card = true;
+					break;
+				}
+				clock_interval_to_deadline(2, NSEC_PER_SEC, &next_uim);
+			}
+			int poll_err = umi_sdx55_poll_loc(host, 200);
+			if (poll_err) {
+				ready = poll_err;
+				break;
+			}
+		}
+		if (!saw_card) {
+			if (sdx55_stop_requested() && (ready == ENODEV || ready == ETIMEDOUT)) ready = 0;
+			break;
+		}
+		sdx55_data_state(UMI_DATA_CONNECTING);
+		ready = sdx55_wait_registration(host, &routes, &provisioned);
+		if (!ready && !sdx55_data_routes_current(&routes)) ready = ENXIO;
+	}
 	if (ready) hakios_tl("UMI SDX55: data call gated before WDS START errno=%d\n", ready);
 	error = ready;
 	/* Recheck the selected WDS subscription before changing its data path. */

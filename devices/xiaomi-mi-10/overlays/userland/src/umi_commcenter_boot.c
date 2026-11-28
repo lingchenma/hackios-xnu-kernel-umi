@@ -4,12 +4,39 @@
 #include <dlfcn.h>
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
+#include <os/log.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 void umi_commcenter_install_state_bridge(void);
+
+static bool bootarg_has_word(const char *args, const char *word)
+{
+    size_t n = strlen(word);
+    for (const char *p = args; (p = strstr(p, word)); p += n) {
+        bool left = (p == args || p[-1] == ' ');
+        bool right = (p[n] == '\0' || p[n] == ' ');
+        if (left && right) return true;
+    }
+    return false;
+}
+
+static bool sdx55_cell_enabled(void)
+{
+    char args[1024] = {0};
+    size_t size = sizeof(args);
+    if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+        size <= sizeof(args) && memchr(args, '\0', size)) {
+        return bootarg_has_word(args, "sdx55_cell=1") &&
+               bootarg_has_word(args, "sdx55_data_call=1");
+    }
+    /* If sandbox denies kern.bootargs, fall back to build marker presence. */
+    return access("/redwood/etc/umi-commcenter", F_OK) == 0;
+}
 
 static io_service_t copy_sdx55_service(void)
 {
@@ -44,6 +71,11 @@ static bool sdx55_online(void)
 static bool attach_running_modem(__unused void *controller, __unused void *error)
 {
     bool ready = sdx55_online();
+    for (unsigned attempt = 0; !ready && attempt < 100; attempt++) {
+        usleep(200000);
+        ready = sdx55_online();
+    }
+    os_log(OS_LOG_DEFAULT, "UMI ABM: SDX55 attachment check ready=%u", ready);
     fprintf(stderr, "UMI ABM: SDX55 attachment check ready=%u\n", ready);
     return ready;
 }
@@ -76,14 +108,20 @@ static bool omit_pci_event_listener(void *abm)
 
 __attribute__((constructor)) static void attach_sdx55(void)
 {
-    if (!sdx55_online()) {
-        fprintf(stderr, "UMI ABM: externally booted SDX55 service unavailable\n");
+    if (!sdx55_cell_enabled()) {
+        os_log(OS_LOG_DEFAULT, "UMI ABM: SDX55 cellular bootargs not enabled");
+        fprintf(stderr, "UMI ABM: SDX55 cellular bootargs not enabled\n");
         return;
     }
+
+    /* Install the state bridge unconditionally so CommCenter reports No SIM /
+     * live SIM state coherently as soon as SDX55 sysctls become active. */
+    umi_commcenter_install_state_bridge();
 
     /* AppleBasebandManager opens this implementation dynamically after main. */
     void *abm = dlopen("/usr/lib/libBasebandManager.dylib", RTLD_LOCAL | RTLD_LAZY);
     if (!abm) {
+        os_log_error(OS_LOG_DEFAULT, "UMI ABM: unable to load Apple boot module (%{public}s)", dlerror());
         fprintf(stderr, "UMI ABM: unable to load Apple boot module (%s)\n", dlerror());
         return;
     }
@@ -94,6 +132,7 @@ __attribute__((constructor)) static void attach_sdx55(void)
      * then invokes the methods at offsets 0x30 and 0x38. */
     enum { prepare_slot = 8, boot_slot = 9 };
     if (!table || !prepare || !boot || table[prepare_slot] != prepare || table[boot_slot] != boot) {
+        os_log_error(OS_LOG_DEFAULT, "UMI ABM: 20F66 boot controller did not match");
         fprintf(stderr, "UMI ABM: 20F66 boot controller did not match\n");
         dlclose(abm);
         return;
@@ -104,6 +143,7 @@ __attribute__((constructor)) static void attach_sdx55(void)
     kern_return_t result = vm_protect(mach_task_self(), page, end - page, false,
         VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
     if (result != KERN_SUCCESS) {
+        os_log_error(OS_LOG_DEFAULT, "UMI ABM: unable to copy boot controller table (%d)", result);
         fprintf(stderr, "UMI ABM: unable to copy boot controller table (%d)\n", result);
         dlclose(abm);
         return;
@@ -115,15 +155,17 @@ __attribute__((constructor)) static void attach_sdx55(void)
     }
     result = vm_protect(mach_task_self(), page, end - page, false, VM_PROT_READ);
     if (result != KERN_SUCCESS) {
+        os_log_error(OS_LOG_DEFAULT, "UMI ABM: unable to restore boot controller table protection (%d)", result);
         fprintf(stderr, "UMI ABM: unable to restore boot controller table protection (%d)\n", result);
         _exit(1);
     }
     if (!listener_compatible) {
+        os_log_error(OS_LOG_DEFAULT, "UMI ABM: 20F66 PCI listener failure path unavailable");
         fprintf(stderr, "UMI ABM: 20F66 PCI listener failure path unavailable\n");
         dlclose(abm);
         return;
     }
     /* Keep the patched image resident until AppleBasebandManager opens it. */
-    umi_commcenter_install_state_bridge();
+    os_log(OS_LOG_DEFAULT, "UMI ABM: selected existing-modem attach for SDX55");
     fprintf(stderr, "UMI ABM: selected existing-modem attach for SDX55\n");
 }

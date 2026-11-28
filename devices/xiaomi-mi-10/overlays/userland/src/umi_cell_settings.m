@@ -1,5 +1,6 @@
 /* SDX55 controls in iOS 16.5 Settings. */
 #import <UIKit/UIKit.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -29,6 +30,21 @@ static struct umi_sdx55_radio_snapshot read_radio(void)
         size != sizeof(radio) || radio.size != size || radio.version != UMI_SDX55_RADIO_VERSION)
         return (struct umi_sdx55_radio_snapshot){.rsrp = INT32_MIN};
     return radio;
+}
+
+static struct umi_sdx55_cell_snapshot read_cell_snapshot(void)
+{
+    struct umi_sdx55_cell_snapshot cell = {0};
+    size_t size = sizeof(cell);
+    if (sysctlbyname(UMI_SDX55_CELL_SYSCTL, &cell, &size, NULL, 0) ||
+        size != sizeof(cell) || cell.size != size || cell.version != UMI_SDX55_CELL_VERSION)
+        return (struct umi_sdx55_cell_snapshot){0};
+    return cell;
+}
+
+static BOOL sdx55_sim_known_absent(struct umi_sdx55_cell_snapshot cell)
+{
+    return cell.active && (cell.valid & UMI_CELL_UIM) && cell.present_mask == 0;
 }
 
 static NSString *data_state(unsigned state)
@@ -112,16 +128,18 @@ static BOOL showVoiceService;
 - (void)refreshRadio
 {
     struct umi_sdx55_radio_snapshot radio = read_radio();
+    struct umi_sdx55_cell_snapshot cell = read_cell_snapshot();
+    BOOL noSim = sdx55_sim_known_absent(cell);
     NSString *carrier = [NSString stringWithUTF8String:radio.operator_name];
     if (!carrier.length) carrier = [NSString stringWithUTF8String:radio.plmn];
-    _dataSwitch.enabled = radio.state != UMI_DATA_UNAVAILABLE;
-    [_dataSwitch setOn:radio.enabled != 0 animated:NO];
-    _rows[1].detailTextLabel.text = data_state(radio.state);
-    _rows[2].detailTextLabel.text = carrier.length ? carrier : @"—";
-    _rows[3].detailTextLabel.text = radio.rsrp == INT32_MIN ? @"—" :
+    _dataSwitch.enabled = !noSim && radio.state != UMI_DATA_UNAVAILABLE;
+    [_dataSwitch setOn:(!noSim && radio.enabled != 0) animated:NO];
+    _rows[1].detailTextLabel.text = noSim ? localized(@"No SIM", @"无 SIM 卡") : data_state(radio.state);
+    _rows[2].detailTextLabel.text = (!noSim && carrier.length) ? carrier : @"—";
+    _rows[3].detailTextLabel.text = (noSim || radio.rsrp == INT32_MIN) ? @"—" :
         [NSString stringWithFormat:@"%uG · %d dBm", radio.rat, radio.rsrp];
     if (showVoiceService) {
-        NSString *status = voice_service();
+        NSString *status = noSim ? localized(@"No SIM", @"无 SIM 卡") : voice_service();
         if (![_rows[4].detailTextLabel.text isEqualToString:status]) {
             _rows[4].detailTextLabel.text = status;
             char message[112];
@@ -134,6 +152,10 @@ static BOOL showVoiceService;
 
 - (void)dataChanged:(UISwitch *)sender
 {
+    if (sdx55_sim_known_absent(read_cell_snapshot())) {
+        [self refreshRadio];
+        return;
+    }
     int value = sender.on;
     int result = sysctlbyname(UMI_SDX55_DATA_SYSCTL, NULL, NULL, &value, sizeof(value));
     int error = result ? errno : 0;
@@ -191,6 +213,13 @@ static char cc_timer;
 static void update_control(UIViewController *controller, __unused SEL cmd)
 {
     struct umi_sdx55_radio_snapshot radio = read_radio();
+    struct umi_sdx55_cell_snapshot cell = read_cell_snapshot();
+    if (sdx55_sim_known_absent(cell)) {
+        [controller setInoperative:YES];
+        [controller setEnabled:NO];
+        [controller setSubtitle:localized(@"No SIM", @"无 SIM 卡")];
+        return;
+    }
     [controller setInoperative:radio.state == UMI_DATA_UNAVAILABLE || [controller _isCellularDataRestricted]];
     [controller setEnabled:radio.enabled != 0];
     [controller setSubtitle:data_state(radio.state)];
@@ -199,7 +228,11 @@ static void update_control(UIViewController *controller, __unused SEL cmd)
 static void tap_control(UIViewController *controller, __unused SEL cmd, __unused id sender)
 {
     struct umi_sdx55_radio_snapshot radio = read_radio();
-    if (radio.state == UMI_DATA_UNAVAILABLE || [controller _isCellularDataRestricted]) return;
+    struct umi_sdx55_cell_snapshot cell = read_cell_snapshot();
+    if (sdx55_sim_known_absent(cell) || radio.state == UMI_DATA_UNAVAILABLE || [controller _isCellularDataRestricted]) {
+        update_control(controller, NULL);
+        return;
+    }
     int value = !radio.enabled;
     int result = sysctlbyname(UMI_SDX55_DATA_SYSCTL, NULL, NULL, &value, sizeof(value));
     int error = result ? errno : 0;
@@ -207,6 +240,16 @@ static void tap_control(UIViewController *controller, __unused SEL cmd, __unused
     snprintf(message, sizeof(message), "UMI Cellular Control Center: switch=%d errno=%d\n", value, error);
     diagnostic(message);
     update_control(controller, NULL);
+}
+
+static BOOL toggle_control(UIViewController *controller, __unused SEL cmd)
+{
+    if (sdx55_sim_known_absent(read_cell_snapshot())) {
+        update_control(controller, NULL);
+        return NO;
+    }
+    tap_control(controller, NULL, nil);
+    return YES;
 }
 
 static void show_control(UIViewController *controller, SEL cmd, BOOL animated)
@@ -237,6 +280,7 @@ static void install_control_center(void)
     Class cls = NSClassFromString(@"CCUIConnectivityCellularDataViewController");
     Method update = class_getInstanceMethod(cls, sel_registerName("_updateState"));
     Method tap = class_getInstanceMethod(cls, sel_registerName("buttonTapped:"));
+    Method toggle = class_getInstanceMethod(cls, sel_registerName("_toggleState"));
     Method appear = class_getInstanceMethod(cls, @selector(viewWillAppear:));
     Method disappear = class_getInstanceMethod(cls, @selector(viewWillDisappear:));
     if (!update || !tap || !appear || !disappear ||
@@ -247,6 +291,7 @@ static void install_control_center(void)
     cc_disappear = (void *)method_getImplementation(disappear);
     class_replaceMethod(cls, method_getName(update), (IMP)update_control, method_getTypeEncoding(update));
     class_replaceMethod(cls, method_getName(tap), (IMP)tap_control, method_getTypeEncoding(tap));
+    if (toggle) class_replaceMethod(cls, method_getName(toggle), (IMP)toggle_control, method_getTypeEncoding(toggle));
     class_replaceMethod(cls, method_getName(appear), (IMP)show_control, method_getTypeEncoding(appear));
     class_replaceMethod(cls, method_getName(disappear), (IMP)hide_control, method_getTypeEncoding(disappear));
     diagnostic("UMI Cellular Control Center: installed SDX55 control\n");
@@ -255,11 +300,152 @@ static void install_control_center(void)
 /* UIKitCore 20F66's publisher copies 0xf28 bytes. The cellular converter
  * reads these primary-line offsets for enable flags, strings, and strength. */
 enum { STATUS_BYTES = 0xf28, STATUS_SIGNAL_ENABLED = 4, STATUS_SERVICE_ENABLED = 6,
-    STATUS_SIGNAL_DBM = 0x1b0, STATUS_SIGNAL_BARS = 0x1b8, STATUS_SERVICE = 0x1c0,
-    STATUS_SERVICE_CROSSFADE = 0x288, STATUS_SERVICE_TYPE = 0x818, STATUS_SERVICE_LENGTH = 100 };
+    STATUS_DATA_ENABLED = 9, STATUS_SIGNAL_DBM = 0x1b0, STATUS_SIGNAL_BARS = 0x1b8,
+    STATUS_SERVICE = 0x1c0, STATUS_SERVICE_CROSSFADE = 0x288,
+    STATUS_SERVICE_TYPE = 0x818, STATUS_SERVICE_LENGTH = 100 };
 static void (*original_post)(id, SEL, const uint8_t *, int);
 static NSData *last_status;
 static struct umi_sdx55_radio_snapshot last_radio;
+static struct umi_sdx55_cell_snapshot last_cell;
+static id sb_aggregator;
+static id st_provider;
+
+@interface NSObject (UMISBStatusBar)
+- (BOOL)_setItem:(int)item enabled:(BOOL)enabled;
+- (void)updateStatusBarItem:(int)item;
+- (void)subscriptionInfoDidChange;
+- (void)setSIMStatus:(NSString *)status;
+- (void)setRegistrationStatus:(NSUInteger)status;
+- (void)setCellularRegistrationStatus:(NSUInteger)status;
+- (void)setSignalStrengthBars:(NSUInteger)bars;
+- (void)setDataConnectionType:(NSUInteger)type;
+- (void)setOperatorName:(NSString *)name;
+@end
+
+static void (*orig_agg_signal)(id, SEL, int, id, id, id, id);
+static void (*orig_agg_service)(id, SEL, int, id, id, id, id, id, id, id, id, id, id, id);
+static void (*orig_agg_data)(id, SEL, int, id, BOOL, id, id);
+static void (*orig_set_signal_mode)(id, SEL, NSInteger);
+static BOOL (*orig_update_signal_view)(id, SEL, id, id, id, BOOL);
+static BOOL (*orig_st_sim_present)(id, SEL, NSInteger);
+static BOOL (*orig_st_needs_uim)(id, SEL);
+static BOOL (*orig_st_radio_dead)(id, SEL);
+static id (*orig_st_sub_info)(id, SEL, NSInteger);
+static void (*orig_st_sim_status_changed)(id, SEL, id, id);
+
+static void agg_update_signal(id self, SEL cmd, int item, id data, id sim, id getter, id setter)
+{
+    sb_aggregator = self;
+    if (sdx55_sim_known_absent(read_cell_snapshot())) {
+        if (setter) ((void (^)(int))setter)(0);
+        [self _setItem:item enabled:NO];
+        return;
+    }
+    if (orig_agg_signal) orig_agg_signal(self, cmd, item, data, sim, getter, setter);
+}
+
+static void agg_update_service(id self, SEL cmd, int item, id data, id sim, id other,
+    id g1, id s1, id g2, id s2, id g3, id s3, id g4, id s4)
+{
+    sb_aggregator = self;
+    if (sdx55_sim_known_absent(read_cell_snapshot())) {
+        if (item == 6) {
+            NSString *no_sim = localized(@"No SIM", @"无SIM卡");
+            if (s1) ((void (^)(NSString *))s1)(no_sim);
+            if (s2) ((void (^)(NSString *))s2)(@"");
+            if (s3) ((void (^)(int))s3)(1);
+            if (s4) ((void (^)(NSString *))s4)(nil);
+            [self _setItem:item enabled:YES];
+        } else {
+            if (s1) ((void (^)(NSString *))s1)(@"");
+            if (s2) ((void (^)(NSString *))s2)(@"");
+            if (s3) ((void (^)(int))s3)(0);
+            if (s4) ((void (^)(NSString *))s4)(nil);
+            [self _setItem:item enabled:NO];
+        }
+        return;
+    }
+    if (orig_agg_service) orig_agg_service(self, cmd, item, data, sim, other, g1, s1, g2, s2, g3, s3, g4, s4);
+}
+
+static void agg_update_data(id self, SEL cmd, int item, id data, BOOL primary, id getter, id setter)
+{
+    sb_aggregator = self;
+    if (sdx55_sim_known_absent(read_cell_snapshot())) {
+        if (setter) ((void (^)(int))setter)(0);
+        [self _setItem:item enabled:NO];
+        return;
+    }
+    if (orig_agg_data) orig_agg_data(self, cmd, item, data, primary, getter, setter);
+}
+
+static void cellular_set_signal_mode(id self, SEL cmd, NSInteger mode)
+{
+    if (sdx55_sim_known_absent(read_cell_snapshot())) {
+        const char *cname = object_getClassName(self);
+        if (cname && strstr(cname, "Cellular")) mode = 0;
+    }
+    orig_set_signal_mode(self, cmd, mode);
+}
+
+static BOOL cellular_update_signal_view(id self, SEL cmd, id view, id update, id entry, BOOL forceDisabled)
+{
+    if (sdx55_sim_known_absent(read_cell_snapshot())) return NO;
+    return orig_update_signal_view(self, cmd, view, update, entry, forceDisabled);
+}
+
+static NSString *ct_sim_not_inserted(void)
+{
+    void **sym = dlsym(RTLD_DEFAULT, "kCTSIMSupportSIMStatusNotInserted");
+    return (sym && *sym) ? (__bridge NSString *)(*sym) : @"kCTSIMSupportSIMStatusNotInserted";
+}
+
+static BOOL st_is_sim_present(id self, SEL cmd, NSInteger slot)
+{
+    st_provider = self;
+    if (sdx55_sim_known_absent(read_cell_snapshot())) return NO;
+    return orig_st_sim_present(self, cmd, slot);
+}
+
+static BOOL st_needs_uim(id self, SEL cmd)
+{
+    st_provider = self;
+    if (sdx55_sim_known_absent(read_cell_snapshot())) return YES;
+    return orig_st_needs_uim(self, cmd);
+}
+
+static BOOL st_is_radio_dead(id self, SEL cmd)
+{
+    st_provider = self;
+    if (sdx55_sim_known_absent(read_cell_snapshot())) return NO;
+    return orig_st_radio_dead(self, cmd);
+}
+
+static void st_sim_status_changed(id self, SEL cmd, id ctx, id status)
+{
+    st_provider = self;
+    if (sdx55_sim_known_absent(read_cell_snapshot())) status = ct_sim_not_inserted();
+    orig_st_sim_status_changed(self, cmd, ctx, status);
+}
+
+static id st_sub_info(id self, SEL cmd, NSInteger slot)
+{
+    st_provider = self;
+    id info = orig_st_sub_info(self, cmd, slot);
+    if (slot == 1 && sdx55_sim_known_absent(read_cell_snapshot()) && info &&
+        [info respondsToSelector:@selector(mutableCopy)]) {
+        id m = [info mutableCopy];
+        if ([m respondsToSelector:@selector(setSIMStatus:)]) [m setSIMStatus:ct_sim_not_inserted()];
+        /* STTelephonyRegistrationStatus: 0=unknown, 1=registering, 2=registered, 3=notRegistered */
+        if ([m respondsToSelector:@selector(setRegistrationStatus:)]) [m setRegistrationStatus:3];
+        if ([m respondsToSelector:@selector(setCellularRegistrationStatus:)]) [m setCellularRegistrationStatus:3];
+        if ([m respondsToSelector:@selector(setSignalStrengthBars:)]) [m setSignalStrengthBars:0];
+        if ([m respondsToSelector:@selector(setDataConnectionType:)]) [m setDataConnectionType:0];
+        if ([m respondsToSelector:@selector(setOperatorName:)]) [m setOperatorName:nil];
+        return m;
+    }
+    return info;
+}
 
 static unsigned signal_bars(int32_t rsrp)
 {
@@ -267,8 +453,23 @@ static unsigned signal_bars(int32_t rsrp)
 }
 
 static void publish_radio(id server, SEL cmd, const uint8_t *status, int actions,
-    struct umi_sdx55_radio_snapshot radio)
+    struct umi_sdx55_radio_snapshot radio, struct umi_sdx55_cell_snapshot cell)
 {
+    if (sdx55_sim_known_absent(cell)) {
+        uint8_t updated[STATUS_BYTES];
+        uint32_t zero = 0, no_sim_type = 1;
+        const char *no_sim = localized(@"No SIM", @"无SIM卡").UTF8String;
+        memcpy(updated, status, sizeof(updated));
+        updated[STATUS_SIGNAL_ENABLED] = 0;
+        updated[STATUS_DATA_ENABLED] = 0;
+        memcpy(updated + STATUS_SIGNAL_BARS, &zero, sizeof(zero));
+        updated[STATUS_SERVICE_ENABLED] = 1;
+        memcpy(updated + STATUS_SERVICE_TYPE, &no_sim_type, sizeof(no_sim_type));
+        strlcpy((char *)updated + STATUS_SERVICE, no_sim, STATUS_SERVICE_LENGTH);
+        strlcpy((char *)updated + STATUS_SERVICE_CROSSFADE, no_sim, STATUS_SERVICE_LENGTH);
+        original_post(server, cmd, updated, actions);
+        return;
+    }
     if (!radio.rat || radio.rsrp == INT32_MIN) {
         original_post(server, cmd, status, actions);
         return;
@@ -291,17 +492,54 @@ static void publish_radio(id server, SEL cmd, const uint8_t *status, int actions
 
 static void post_status(id server, SEL cmd, const uint8_t *status, int actions)
 {
-    if (!status || !NSThread.isMainThread) {
+    if (!status) {
         original_post(server, cmd, status, actions);
         return;
     }
-    last_status = [NSData dataWithBytes:status length:STATUS_BYTES];
-    last_radio = read_radio();
-    publish_radio(server, cmd, status, actions, last_radio);
+    struct umi_sdx55_radio_snapshot radio = read_radio();
+    struct umi_sdx55_cell_snapshot cell = read_cell_snapshot();
+    if (NSThread.isMainThread) {
+        last_status = [NSData dataWithBytes:status length:STATUS_BYTES];
+        last_radio = radio;
+        last_cell = cell;
+    }
+    publish_radio(server, cmd, status, actions, radio, cell);
 }
 
 static void install_status_bar(void)
 {
+    Class st = NSClassFromString(@"STTelephonyStateProvider");
+    if (st) {
+        Method m1 = class_getInstanceMethod(st, sel_registerName("isSIMPresentForSlot:"));
+        Method m2 = class_getInstanceMethod(st, sel_registerName("needsUserIdentificationModule"));
+        Method m3 = class_getInstanceMethod(st, sel_registerName("subscriptionInfoForSlot:"));
+        Method m4 = class_getInstanceMethod(st, sel_registerName("isRadioModuleDead"));
+        Method m5 = class_getInstanceMethod(st, sel_registerName("simStatusDidChange:status:"));
+        if (m1) orig_st_sim_present = (void *)method_setImplementation(m1, (IMP)st_is_sim_present);
+        if (m2) orig_st_needs_uim = (void *)method_setImplementation(m2, (IMP)st_needs_uim);
+        if (m3) orig_st_sub_info = (void *)method_setImplementation(m3, (IMP)st_sub_info);
+        if (m4) orig_st_radio_dead = (void *)method_setImplementation(m4, (IMP)st_is_radio_dead);
+        if (m5) orig_st_sim_status_changed = (void *)method_setImplementation(m5, (IMP)st_sim_status_changed);
+    }
+    Class agg = NSClassFromString(@"SBStatusBarStateAggregator");
+    if (agg) {
+        Method msig = class_getInstanceMethod(agg, sel_registerName("_updateSignalStrengthItem:withData:SIMInfo:barsGetter:barsSetter:"));
+        Method msrv = class_getInstanceMethod(agg, sel_registerName("_updateServiceItem:withData:SIMInfo:otherSIMInfo:serviceStringGetter:serviceStringSetter:serviceCrossfadeStringGetter:serviceCrossfadeStringSetter:serviceContentTypeGetter:serviceContentTypeSetter:serviceBadgeStringGetter:serviceBadgeStringSetter:"));
+        Method mdat = class_getInstanceMethod(agg, sel_registerName("_updateDataNetworkItem:withData:primary:dataNetworkTypeGetter:dataNetworkTypeSetter:"));
+        if (msig) orig_agg_signal = (void *)method_setImplementation(msig, (IMP)agg_update_signal);
+        if (msrv) orig_agg_service = (void *)method_setImplementation(msrv, (IMP)agg_update_service);
+        if (mdat) orig_agg_data = (void *)method_setImplementation(mdat, (IMP)agg_update_data);
+    }
+    Class sigView = NSClassFromString(@"_UIStatusBarSignalView");
+    if (sigView) {
+        Method sm = class_getInstanceMethod(sigView, sel_registerName("setSignalMode:"));
+        if (sm) orig_set_signal_mode = (void *)method_setImplementation(sm, (IMP)cellular_set_signal_mode);
+    }
+    Class cellItem = NSClassFromString(@"_UIStatusBarCellularItem");
+    if (cellItem) {
+        Method uv = class_getInstanceMethod(cellItem, sel_registerName("_updateSignalView:withUpdate:entry:forceShowingDisabledSignalBars:"));
+        if (uv) orig_update_signal_view = (void *)method_setImplementation(uv, (IMP)cellular_update_signal_view);
+    }
     Class server = NSClassFromString(@"UIStatusBarServer");
     SEL post = sel_registerName("postStatusBarData:withActions:");
     Method method = class_getClassMethod(server, post);
@@ -311,12 +549,32 @@ static void install_status_bar(void)
     if (!strstr(data_type, "[46B][64c][64c][256c]iiii[100c][100c]")) return;
     original_post = (void *)method_getImplementation(method);
     class_replaceMethod(object_getClass(server), post, (IMP)post_status, method_getTypeEncoding(method));
+    SEL shared = sel_registerName("sharedInstance");
+    if (agg && [agg respondsToSelector:shared]) {
+        id instance = ((id (*)(id, SEL))objc_msgSend)(agg, shared);
+        if (instance && [instance respondsToSelector:@selector(updateStatusBarItem:)]) {
+            sb_aggregator = instance;
+            [instance updateStatusBarItem:4];
+            [instance updateStatusBarItem:6];
+            [instance updateStatusBarItem:9];
+        }
+    }
     [NSTimer scheduledTimerWithTimeInterval:2 repeats:YES block:^(__unused NSTimer *timer) {
-        if (!last_status) return;
         struct umi_sdx55_radio_snapshot next = read_radio();
-        if (memcmp(&next, &last_radio, sizeof(next)) == 0) return;
+        struct umi_sdx55_cell_snapshot next_cell = read_cell_snapshot();
+        BOOL changed = memcmp(&next, &last_radio, sizeof(next)) != 0 ||
+                       memcmp(&next_cell, &last_cell, sizeof(next_cell)) != 0;
+        if (!changed) return;
         last_radio = next;
-        publish_radio(server, post, last_status.bytes, 0, next);
+        last_cell = next_cell;
+        if (st_provider && [st_provider respondsToSelector:@selector(subscriptionInfoDidChange)])
+            [st_provider subscriptionInfoDidChange];
+        if (sb_aggregator && [sb_aggregator respondsToSelector:@selector(updateStatusBarItem:)]) {
+            [sb_aggregator updateStatusBarItem:4];
+            [sb_aggregator updateStatusBarItem:6];
+            [sb_aggregator updateStatusBarItem:9];
+        }
+        if (last_status) publish_radio(server, post, last_status.bytes, 0, next, next_cell);
     }];
     diagnostic("UMI Cellular Status Bar: installed SDX55 publisher\n");
 }

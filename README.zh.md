@@ -31,7 +31,7 @@
 ## 小米 10（UMI，骁龙 865）：移植状态
 
 下面每一项都是在手机上的内存会话里验证的（`fastboot boot` 进内存，不刷写任何分区，重启后手机回到它自己的
-Android）。蜂窝通话与短信最近一次实测在 **2026-11-15**，其余硬件、锁屏、蓝牙、充电、原生 USB 与屏幕使用时间更新至 **2026-11-28**。默认启动参数在 [`devices/xiaomi-mi-10/boot.args`](devices/xiaomi-mi-10/boot.args)；构建和运行方法见
+Android）。蜂窝通话与短信最近一次实测在 **2026-11-15**，其余硬件、锁屏密码、蓝牙、充电、原生 USB、屏幕使用时间与无 SIM 卡蜂窝状态更新至 **2026-11-28**。默认启动参数在 [`devices/xiaomi-mi-10/boot.args`](devices/xiaomi-mi-10/boot.args)；构建和运行方法见
 [devices/xiaomi-mi-10/README.md](devices/xiaomi-mi-10/README.md)。
 
 ### 已经可用（真机验证）
@@ -112,6 +112,8 @@ Mac 复用原有信任记录读到 iOS 16.5 和 `iPhone10,3`，连续采集 60 �
 
 | 日期 | 问题 | 原因 | 修复 | 提交 |
 |---|---|---|---|---|
+| 2026-11-28 | 未插 SIM 卡时状态栏显示「无服务」/「正在搜索」及搜索信号条、控制中心流量开关可点，且开机 60 秒后状态回退 | `umi_commcenter_boot.c` 在 `CommCenter` 早于 `AppleBaseband` 发布启动时直接退出构造函数；`umi_cell_settings.m` 未同步覆盖现代状态栏与 `STTelephonyStateProvider`；`umi_pcie2.c` 在空卡槽上报 `card_state == 2` 导致 60 秒超时返回 `ETIMEDOUT` 后关闭了 `cell_view.active` | `attach_running_modem` 轮询等待 `sdx55_online()` 并无条件安装状态桥；在 `CommCenter`、`STTelephonyStateProvider`（`kCTSIMSupportSIMStatusNotInserted`、`notRegistered=3`）、状态栏（显示 `无SIM卡`/`No SIM` 并隐藏搜索信号条）、控制中心（开关置灰禁用）及「设置 → 蜂窝网络」全链路对齐无卡状态；`umi_pcie2.c` 在交互模式下 `present_mask == 0` 时持续保持 `cell_view` 活跃并监听插卡。`umi-cell-v21.img` 实机 120 秒全程日志无回退 | 本次提交 |
+| 2026-11-28 | 持久卷上锁屏修改密码与清除密码（`passcode-v16`） | 需完善改密/清密事务、条目密钥切换与跨重启保留逻辑 | 在 `umi_aks_state.h`、`umi_aks_crypto.h`、`item-keys.c`、`UmiAksNative.h` 与 `ui-controller.c` 完成改密与清密闭环（`/private/var` 全卷 `CPROTECT` 仍未开启，见 [ENCRYPTION-PLAN.md](devices/xiaomi-mi-10/ENCRYPTION-PLAN.md)）；主机 ASan/UBSan 测试与真机跨重启均已通过 | 前序提交 |
 | 2026-11-28 | 「屏幕使用时间」能打开但无法写入新增使用统计（`Cannot persist usage`） | `coreduetd` 已正常记录事件，但 `UsageTrackingAgent` 经 `Categories` 调用 `ContextKit`（`ContextService`）为网页域名分类时因缺少本地 Lucene 索引返回 `com.apple.siri.context` Code 7，导致整次使用报告抓取与落盘中止 | 新增 `umi_usagetracking.m`（注入 `UsageTrackingAgent`），仅当 `ContextKit` 不可用（`com.apple.siri.context` / XPC 4099）时回退为 `Other`（`DH1009`）并清除错误；`umi-st-v15.img` 实机补写 12 份报告并持续落盘 | `3330b49` |
 | 2026-11-28 | 已配对原生 USB（`0x05ac:0x12a8`）亮屏下偶发断连（`0xe00002ed`） | `usb-diag1` 抓到掉线前 `GCTL=0x102000`（`DSBLCLKGTNG=0`），28 秒后在未调用 `XDCI_POWER_OFF` 的情况下 `USB30_PRIM`（`DWC3` 与 `QSCRATCH`）回到上电复位默认值（`dctl=0xf00000`、`hs=0x10000000`、`ss=0`）；稳定轮次均为 `gctl=0x102001` | 在 `UmiDwc3Xdci.cpp` 中清除 `gdsc()` 的 `HW_CONTROL`、强制置位 `GCTL.DSBLCLKGTNG=1`，并加入 `usbWatchdogThread` 在检测到异常上电复位时自动重配时钟/PHY/PIPE 并重新枚举；`usb-v14` 与 `st-v15` 两轮均通过 180s 日志 + 90s 空闲 + 30s 复测（0 断连） | `b3719be` |
 | 2026-11-26 | 持久数据卷上「设置 → 屏幕使用时间」打开卡死 | `mkjobs.py` 清除了 `com.apple.ScreenTimeAgent.plist` 的 `LaunchEvents`；在首次解锁前被唤醒时（`MKBUserUnlockedSinceBoot() == 0`），`ScreenTimeAgent` 永远等不到 `com.apple.mobile.keybagd.first_unlock`，导致 `STAdminPersistenceController` 与小组件在 `CoreData` XPC 同步调用中死等 | 在 `mkjobs.py` 与 `build-hardware-profile.py` 中为 `com.apple.ScreenTimeAgent.plist` 保留 `LaunchEvents.com.apple.notifyd.matching`；实机验证「屏幕使用时间」与小组件均 0 卡顿打开并加载历史记录（新增使用记录持久化仍报 `com.apple.siri.context` Code 7 待修） | 本次提交 |
