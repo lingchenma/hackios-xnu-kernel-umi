@@ -119,13 +119,19 @@ umi_smb5_select_target(uint32_t typec_snk, uint32_t apsd_type, uint32_t *target_
 	}
 }
 
-static void
-umi_smb5_update_icl(uint32_t usb_rt, uint32_t typec_snk, uint32_t apsd_type)
+static void umi_smb5_update_icl(uint32_t usb_rt, uint32_t typec_snk, uint32_t apsd_type,
+    uint32_t aicl_status, uint32_t settled_ma)
 {
-	static uint32_t last_applied_ma;
+	static uint32_t last_applied_ma, rerun_cooldown, rerun_attempts;
 	if (!(usb_rt & (1u << 4))) {
 		last_applied_ma = 0;
+		rerun_cooldown = 0;
+		rerun_attempts = 0;
 		return;
+	}
+	if (rerun_cooldown > 0) rerun_cooldown--;
+	if (settled_ma > 500) {
+		rerun_attempts = 0;
 	}
 
 	uint32_t target_ma = 500;
@@ -160,7 +166,11 @@ umi_smb5_update_icl(uint32_t usb_rt, uint32_t typec_snk, uint32_t apsd_type)
 	uint8_t want_icl = (uint8_t)(target_ma / 50);
 	bool need_update = (cur_icl != want_icl) || !(usb_opts & 0x01u) ||
 	    (icl_ovr & 0x01u) || !(load_cfg & 0x10u) || (suspend & 0x01u) || !(aicl_opt & 0x04u);
-	if (!need_update) return;
+	/* Re-attaching USB during native handoff can collapse hardware ICL to 500 mA
+	 * with aicl=0 even while USBIN_CURRENT_LIMIT_CFG (0x70) stays at 3000 mA. */
+	bool collapsed_aicl = !need_update && settled_ma <= 500 && !(aicl_status & 0x01u) &&
+	    rerun_cooldown == 0 && rerun_attempts < 3;
+	if (!need_update && !collapsed_aicl) return;
 
 	/* Configure SW_OVERRIDE_HC_MODE as in smblib_set_icl_current / smblib_icl_override. */
 	bool ok = true;
@@ -172,6 +182,12 @@ umi_smb5_update_icl(uint32_t usb_rt, uint32_t typec_snk, uint32_t apsd_type)
 	if (suspend & 0x01u) ok &= umi_fg_write(UMI_SMB_USB, 0x40, (uint8_t)(suspend & ~0x01u));
 	if (umi_fg_owner[UMI_SMB_MISC] == 0) {
 		(void)umi_fg_write(UMI_SMB_MISC, 0x44, 0x01u); /* RERUN_AICL_BIT */
+	}
+	if (collapsed_aicl) {
+		rerun_cooldown = 3;
+		rerun_attempts++;
+		printf("UMI SMB5: reran AICL after settled=%u mA aicl=%#x (attempt %u)\n",
+		    settled_ma, aicl_status, rerun_attempts);
 	}
 	if (ok && last_applied_ma != target_ma) {
 		printf("UMI SMB5: raised ICL target to %u mA (typec_snk=%#x apsd_type=%#x)\n",
@@ -266,10 +282,12 @@ umi_fg_sample(struct hakios_battery_state *b)
 		if (!umi_fg_read(UMI_SMB_CHARGER, 0x06, 1, &phase) ||
 		    !umi_fg_read(UMI_SMB_USB, 0x10, 1, &usb)) return false;
 
-		uint32_t typec_snk = 0, apsd_type = 0, icl = 0;
+		uint32_t typec_snk = 0, apsd_type = 0, icl = 0, path = 0;
 		(void)umi_fg_read(UMI_SMB_TYPEC, 0x06, 1, &typec_snk);
 		(void)umi_fg_read(UMI_SMB_USB, 0x08, 1, &apsd_type);
-		umi_smb5_update_icl(usb, typec_snk & 0x0fu, apsd_type & 0x7fu);
+		(void)umi_fg_read(UMI_SMB_DCDC, 0x0a, 2, &path);
+		(void)umi_fg_read(UMI_SMB_DCDC, 0x06, 3, &icl);
+		umi_smb5_update_icl(usb, typec_snk & 0x0fu, apsd_type & 0x7fu, path & 0xffu, (icl >> 16) * 50);
 
 		int32_t voltage = (int32_t)((int64_t)(vi & 0xffff) * 122070 / 1000);
 		if (voltage < 2500000 || voltage > 5000000) return false;

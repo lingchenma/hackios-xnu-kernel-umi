@@ -276,6 +276,8 @@ def merged_args(hardware, paired):
     for key in ('sdx55_return', 'loader_return_after'):
         require(result.pop(key) == '0', f'{key} would change behavior')
     result.pop('cpuload', None)
+    if result.get('cpufreq') == '1':
+        result['cpufreq'] = '2'
     result['epoch'] = str(int(time.time()))
     return (' '.join(f'{k}={v}' for k, v in result.items()) + '\0').encode()
 

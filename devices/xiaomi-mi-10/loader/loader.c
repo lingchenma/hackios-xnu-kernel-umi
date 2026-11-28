@@ -2960,7 +2960,7 @@ umi_bootargs_ok(const struct payload_info *pi)
 			if (metal || end - c != 7 || c[6] < '1' || c[6] > '3') ok = 0;
 			metal = 1;
 		} else if (starts_with(c, "cpufreq=")) {
-			if (cpufreq || end - c != 9 || c[8] != '1') ok = 0;
+			if (cpufreq || end - c != 9 || (c[8] != '1' && c[8] != '2')) ok = 0;
 			cpufreq = 1;
 		} else if (starts_with(c, "fb_scan=")) {
 			if (end - c != 9 || c[8] != '1') ok = 0;

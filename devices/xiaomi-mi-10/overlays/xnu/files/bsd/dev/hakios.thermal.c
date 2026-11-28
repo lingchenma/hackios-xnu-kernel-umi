@@ -168,8 +168,9 @@ write_text(int battery)
 		if (gov.top[d] < 0) {
 			n += snprintf(text + n, sizeof(text) - n, "%-12s not ours\n", names[d]);
 		} else {
-			n += snprintf(text + n, sizeof(text) - n, "%-12s row %d of %d, %u MHz of %u\n", names[d], gov.cap[d],
-			    gov.top[d], hakios_cpufreq_khz(d, gov.cap[d]) / 1000, hakios_cpufreq_khz(d, gov.top[d]) / 1000);
+			int row = hakios_cpufreq_current(d);
+			n += snprintf(text + n, sizeof(text) - n, "%-12s row %d cap %d/%d (%u/%u MHz)\n", names[d], row,
+			    gov.cap[d], gov.top[d], hakios_cpufreq_khz(d, row) / 1000, hakios_cpufreq_khz(d, gov.top[d]) / 1000);
 		}
 	}
 	for (int z = 0; z < THERMAL_ZONES && n < sizeof(text); z++) {
@@ -205,7 +206,8 @@ thermal_thread(__unused void *arg, __unused wait_result_t wr)
 		}
 		flags = thermal_gov_step(&gov, readings, battery);
 
-		if ((flags & THERMAL_CAPS_CHANGED) && thermal_caps_on) {
+		bool adaptive = thermal_caps_on && hakios_cpufreq_adapt(gov.cap, battery);
+		if ((flags & THERMAL_CAPS_CHANGED) && thermal_caps_on && !adaptive) {
 			for (int d = 0; d < THERMAL_DOMAINS; d++) {
 				hakios_cpufreq_cap(d, gov.cap[d]);
 			}
@@ -226,7 +228,17 @@ thermal_thread(__unused void *arg, __unused wait_result_t wr)
 			    hakios_thermal_zones[gov.hottest].name, tenths_text(gov.hottest_temp, a, sizeof(a)),
 			    THERMAL_EMERGENCY_TICKS * THERMAL_TICK_MS);
 		}
-		if (++ticks % (60000 / THERMAL_TICK_MS) == 0) {
+		ticks++;
+		if (adaptive && (ticks == 1 || ticks % (30000 / THERMAL_TICK_MS) == 0)) {
+			char b[16];
+			tell("thermal: CPU requests %u/%u/%u MHz, battery %s C, hottest %s at %s C\n",
+			    hakios_cpufreq_khz(0, hakios_cpufreq_current(0)) / 1000,
+			    hakios_cpufreq_khz(1, hakios_cpufreq_current(1)) / 1000,
+			    hakios_cpufreq_khz(2, hakios_cpufreq_current(2)) / 1000,
+			    tenths_text(battery < -2000 ? THERMAL_INVALID : battery, b, sizeof(b)),
+			    gov.hottest >= 0 ? hakios_thermal_zones[gov.hottest].name : "-", tenths_text(gov.hottest_temp, a, sizeof(a)));
+		}
+		if (ticks % (60000 / THERMAL_TICK_MS) == 0) {
 			tell("thermal: a minute: %s, hottest %s at %s C, slowed %u times so far\n", thermal_level_name(gov.level),
 			    gov.hottest >= 0 ? hakios_thermal_zones[gov.hottest].name : "-", tenths_text(gov.hottest_temp, a, sizeof(a)),
 			    gov.throttles);

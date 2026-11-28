@@ -1,13 +1,11 @@
 /*
- * The clock speed of the processor cores the kernel runs on, on the POCO X5 Pro (redwood).
- * Only with boot-arg cpufreq=1: the addresses are this phone's.
+ * CPU frequency control on the Xiaomi Mi 10 (UMI).
+ * cpufreq=1 selects the full table. UMI cpufreq=2 selects demand-based scaling.
  *
  * The boot loader leaves each group of cores at a modest frequency and expects the operating
  * system to ask for more. On this SoC that is one register write: the hardware ("EPSS") has
  * a table of frequencies per group and switches the clock source and the supply voltage by
- * itself when told which row is wanted. There is no reason for us ever to want less than the
- * top row, for every group that has a core of ours in it (one core, unless boot-arg cpus=N
- * says more).
+ * itself when told which row is wanted. The thermal worker arbitrates load requests and caps.
  *
  * Register layout: Linux drivers/cpufreq/qcom-cpufreq-hw.c ("epss" variant).
  */
@@ -22,6 +20,7 @@
 #include <sys/hakios.board.h>
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
+#include "umi_cpu_policy.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
@@ -63,6 +62,7 @@ tell(const char *format, ...)
 #define EPSS_PERF_STATE         0x320           /* the row that is wanted */
 #define XO_KHZ                  19200
 #define ALTERNATE_KHZ           300000          /* source 0: a fixed 300 MHz */
+#define BATTERY_COOL_SECONDS    15u
 
 /* How fast a simple loop runs, in thousands of iterations per millisecond. */
 static uint32_t
@@ -90,7 +90,20 @@ domain_of(uint32_t phys_id)
 /* each group's registers and the highest row of its table, once raised: for the thermal service's caps */
 static vm_offset_t epss_base[EPSS_DOMAINS];
 static int epss_top[EPSS_DOMAINS] = { -1, -1, -1 };
+static int epss_current[EPSS_DOMAINS] = { -1, -1, -1 };
 static uint32_t epss_khz[EPSS_DOMAINS][EPSS_TABLE_ROWS];
+static bool adaptive_freq;
+static uint64_t battery_cool_interval;
+static const uint32_t adaptive_floor_khz[EPSS_DOMAINS] = { 800000, 1000000, 1200000 };
+static const uint32_t adaptive_top_khz[EPSS_DOMAINS] = { 1600000, 2000000, 2250000 };
+static const uint32_t adaptive_warm_khz[EPSS_DOMAINS] = { 1300000, 1550000, 1750000 };
+
+static int
+row_for_limit(uint32_t domain, int top, uint32_t khz)
+{
+	while (top > 0 && epss_khz[domain][top] > khz) top--;
+	return top;
+}
 
 static void
 raise_domain(uint32_t domain, uint32_t cores)
@@ -111,12 +124,13 @@ raise_domain(uint32_t domain, uint32_t cores)
 		epss_khz[domain][row] = khz;
 	}
 	epss_base[domain] = base;
-	epss_top[domain] = (int)top;
+	epss_top[domain] = adaptive_freq ? row_for_limit(domain, (int)top, adaptive_top_khz[domain]) : (int)top;
+	epss_current[domain] = epss_top[domain];
 	was = *(volatile uint32_t *)(base + EPSS_PERF_STATE);
-	*(volatile uint32_t *)(base + EPSS_PERF_STATE) = top;
+	*(volatile uint32_t *)(base + EPSS_PERF_STATE) = (uint32_t)epss_current[domain];
 	delay_for_interval(20, NSEC_PER_MSEC);
-	tell("cpufreq: group %u (%u of our cores): row %u -> %u of the frequency table, %u MHz\n", domain, cores, was, top,
-	    top_khz / 1000);
+	tell("cpufreq: group %u (%u of our cores): row %u -> %d of the frequency table, %u MHz (hardware max %u MHz)\n",
+	    domain, cores, was, epss_current[domain], epss_khz[domain][epss_current[domain]] / 1000, top_khz / 1000);
 }
 
 /*
@@ -140,8 +154,12 @@ hakios_cpufreq_khz(uint32_t domain, int row)
 	return epss_khz[domain][row];
 }
 
-void
-hakios_cpufreq_cap(uint32_t domain, int row)
+int hakios_cpufreq_current(uint32_t domain)
+{
+	return domain < EPSS_DOMAINS ? epss_current[domain] : -1;
+}
+
+void hakios_cpufreq_cap(uint32_t domain, int row)
 {
 	if (domain >= EPSS_DOMAINS || epss_top[domain] < 0) {
 		return;
@@ -152,7 +170,46 @@ hakios_cpufreq_cap(uint32_t domain, int row)
 	if (row > epss_top[domain]) {
 		row = epss_top[domain];
 	}
-	*(volatile uint32_t *)(epss_base[domain] + EPSS_PERF_STATE) = (uint32_t)row;
+	if (epss_current[domain] != row) {
+		*(volatile uint32_t *)(epss_base[domain] + EPSS_PERF_STATE) = (uint32_t)row;
+		epss_current[domain] = row;
+	}
+}
+
+/* Called only by the thermal worker, which owns all runtime EPSS writes. */
+bool hakios_cpufreq_adapt(const int caps[EPSS_DOMAINS], int battery)
+{
+	if (!adaptive_freq) return false;
+	static uint64_t previous_time, previous_idle[MAX_CPUS];
+	static bool sampled[MAX_CPUS];
+	static struct umi_cpu_battery_policy battery_policy;
+	static unsigned light_samples[EPSS_DOMAINS];
+	const ml_topology_info_t *topology = ml_get_topology_info();
+	int peak[EPSS_DOMAINS] = {-1, -1, -1};
+	uint64_t now = mach_absolute_time();
+	for (unsigned i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
+		uint64_t idle;
+		if (!ml_cpu_idle_time((int)i, &idle)) { sampled[i] = false; continue; }
+		unsigned d = domain_of(topology->cpus[i].phys_id);
+		if (sampled[i]) {
+			int busy = umi_cpu_busy_percent(now - previous_time, previous_idle[i], idle);
+			if (busy > peak[d]) peak[d] = busy;
+		}
+		previous_idle[i] = idle;
+		sampled[i] = true;
+	}
+	previous_time = now;
+	bool was_warm = battery_policy.warm;
+	bool warm = umi_cpu_battery_warm(&battery_policy, battery, now, battery_cool_interval);
+	for (unsigned d = 0; d < EPSS_DOMAINS; d++) {
+		if (caps[d] < 0) continue;
+		int cap = warm ? row_for_limit(d, caps[d], adaptive_warm_khz[d]) : caps[d];
+		int floor = row_for_limit(d, cap, adaptive_floor_khz[d]);
+		int row = umi_cpu_target_row(epss_current[d], floor, cap, peak[d], &light_samples[d]);
+		hakios_cpufreq_cap(d, row);
+	}
+	if (was_warm != warm) tell("cpufreq: battery %d tenths C, warm limits %s\n", battery, warm ? "on" : "off");
+	return true;
 }
 
 /*
@@ -212,8 +269,7 @@ static struct {
 	uint32_t core[BENCH_THREADS];
 } bench;
 
-static void
-bench_thread(void *arg, wait_result_t wr __unused)
+static void bench_thread(void *arg, wait_result_t wr __unused)
 {
 	const vm_size_t size = 16u << 20;
 	uintptr_t index = (uintptr_t)arg;
@@ -619,6 +675,11 @@ hakios_cpufreq_init(void)
 	enabled = 0;
 	if (!PE_parse_boot_argn("cpufreq", &enabled, sizeof(enabled)) || !enabled) {
 		return;
+	}
+	adaptive_freq = enabled == 2;
+	if (adaptive_freq) {
+		clock_interval_to_absolutetime_interval(BATTERY_COOL_SECONDS, NSEC_PER_SEC, &battery_cool_interval);
+		tell("cpufreq: UMI demand-based scaling enabled; battery cool hold %u s\n", BATTERY_COOL_SECONDS);
 	}
 	for (unsigned int i = 0; i < topology->num_cpus; i++) {
 		cores[domain_of(topology->cpus[i].phys_id)]++;
