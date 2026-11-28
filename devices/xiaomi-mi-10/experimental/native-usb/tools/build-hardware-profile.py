@@ -208,6 +208,18 @@ def make_helper(full, paired, tmp, check_tools, sdk, crash_reports=False, inspec
                     '-framework', 'CoreFoundation', '-framework', 'IOKit', '-weak_framework', 'MobileContainerManager',
                     '-weak_framework', 'MobileKeyBag', sources / 'inject_bluetooth.c', sources / 'umi_bluetooth_cache.m',
                     '-o', dest / bluetooth], check=True)
+    usagetracking = 'lib/umi-usagetracking.dylib'
+    subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64-apple-ios16.5',
+                    '-miphoneos-version-min=16.5', '-isysroot', sdk, '-Wall', '-Wextra', '-Werror',
+                    '-O1', '-dynamiclib', '-fobjc-arc', '-framework', 'Foundation', '-lobjc',
+                    '-install_name', '/redwood/' + usagetracking,
+                    sources / 'umi_usagetracking.m', '-o', dest / usagetracking], check=True)
+    records[usagetracking] = (f'100755\t0\t0\t{usagetracking}', dest, stat.S_IFREG | 0o755, [])
+    inject_conf = dest / 'etc/inject.conf'
+    inject_text = inject_conf.read_text()
+    inject_line = f'/redwood/{usagetracking} UsageTrackingAgent\n'
+    if inject_line not in inject_text:
+        inject_conf.write_text(inject_text + inject_line)
     dest.with_suffix('.manifest').write_text(''.join(records[k][0] + '\n' for k in sorted(records)))
     image = dest.with_suffix('.apfs')
     subprocess.run([sys.executable, APFS / 'mkapfs.py', '-z', '--plain', 'fw', '--plain', 'sdx55m',

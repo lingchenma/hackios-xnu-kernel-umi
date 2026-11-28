@@ -158,7 +158,8 @@ INJECT=${INJECT-"/redwood/lib/libhakios.dylib backboardd containermanagerd conta
 /redwood/lib/libhakios.app.dylib Sileo
 /redwood/lib/libhakios.tweaks.dylib Preferences
 /redwood/lib/libhakios.compass.dylib Compass
-/redwood/lib/umi-posterboard.dylib PosterBoard"}
+/redwood/lib/umi-posterboard.dylib PosterBoard
+/redwood/lib/umi-usagetracking.dylib UsageTrackingAgent"}
 [ "${BLUETOOTH-0}" != 1 ] || INJECT="$INJECT
 /redwood/lib/libhakios.bluetooth.dylib bluetoothd"
 # STOREFRONT=1: and a library of ours inside appstored as well (src/inject_store.c). It is not in the
@@ -219,6 +220,9 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		$DYN -target arm64-apple-ios16.5 -Wall -Wextra -Werror -dynamiclib -fobjc-arc -framework Foundation \
 			-install_name /redwood/lib/umi-posterboard.dylib \
 			src/umi_posterboard.m -o obj/umi-posterboard.dylib
+		$DYN -target arm64-apple-ios16.5 -Wall -Wextra -Werror -dynamiclib -fobjc-arc -framework Foundation -lobjc \
+			-install_name /redwood/lib/umi-usagetracking.dylib \
+			src/umi_usagetracking.m -o obj/umi-usagetracking.dylib
 		if [ "${UMI_COMMCENTER:-0}" = 1 ]; then
 			$DYN -target arm64-apple-ios16.5 -Wall -Wextra -Werror -dynamiclib -fobjc-arc \
 				-I../devices/xiaomi-mi-10/overlays/xnu/files/bsd \
@@ -358,6 +362,7 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	[ -f obj/libhakios.compass.dylib ] && cp obj/libhakios.compass.dylib root/lib/
 	[ -f obj/libhakios.tweaks.dylib ] && cp obj/libhakios.tweaks.dylib root/lib/
 	[ ! -f obj/umi-posterboard.dylib ] || cp obj/umi-posterboard.dylib root/lib/
+	[ ! -f obj/umi-usagetracking.dylib ] || cp obj/umi-usagetracking.dylib root/lib/
 	if [ -f obj/HakiosAudio ]; then
 		mkdir -p root/lib/HakiosAudio.driver
 		cp obj/HakiosAudio root/lib/HakiosAudio.driver/
