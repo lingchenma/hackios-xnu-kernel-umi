@@ -123,7 +123,9 @@ The previous UMI kernel and userland history is retained by the integration merg
 
 ## 系统文件选择器 · 2026-11-29
 
-在隔离实机上，用户已确认点击 TrollStore 的「Install IPA File」可以打开文件列表或「浏览」页面。修复前，同一入口提示「找不到请求的 app 扩展」。此前 `cap7` 的点按日志记录了 `UIDocumentPickerViewController` 在呈现远程视图时弹出警告。修复前的诊断在手机上读取扩展文件，并以 `mobile` 身份按标识符查询了 5 轮，每轮均得到下表结果。
+**日常 iOS 实机验收通过。** 在原有 HFS 数据卷上，先将两份旧索引备份到 Mac。迁移后，手机保留的两份原件与 Mac 备份的 SHA-256 逐一匹配。iOS 重新生成了 `SystemDataOnly` 和普通索引，两份文件的 inode 均已改变。用户解锁后再次点开 TrollStore 的「Install IPA File」，确认文件选择器正常可用。
+
+修复前，同一入口提示「找不到请求的 app 扩展」。此前 `cap7` 的点按日志记录了 `UIDocumentPickerViewController` 在呈现远程视图时弹出警告。修复前的诊断在手机上读取扩展文件，并以 `mobile` 身份按标识符查询了 5 轮，每轮均得到下表结果。
 
 | 系统扩展 | 实机主程序 | 查询结果 | 同一框架内可查到的扩展 |
 |---|---|---|---|
