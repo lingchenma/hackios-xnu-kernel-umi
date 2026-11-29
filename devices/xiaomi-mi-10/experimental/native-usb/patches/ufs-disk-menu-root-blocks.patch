@@ -1,0 +1,58 @@
+--- a/ufs-disk-menu.c
++++ b/ufs-disk-menu.c
+@@ -1,10 +1,12 @@
+ #define DISK_FIRST UMI_DARWIN_FIRST
+ #define DISK_LAST  UMI_DARWIN_LAST
+ #define DISK_LUN0_BLOCKS 62201856ULL
+-#define DISK_ROOT_BLOCKS 705475ULL
++#define DISK_ROOT_MIN_BLOCKS 600000ULL
++#define DISK_ROOT_MAX_BLOCKS 1374208ULL
+ #define DISK_BYTES_PER_BLOCK 4096U
+ 
+ static efi_block_io *disk_lun;
++static uint64_t disk_root_blocks = 705475ULL;
+ static efi_block_media disk_media = {
+ 	.media_id = 1, .present = 1, .logical = 1, .read_only = 1,
+ 	.block_size = DISK_BYTES_PER_BLOCK, .io_align = 4096, .last_block = DISK_LAST - DISK_FIRST,
+@@ -141,11 +143,15 @@
+ 		print("Darwin UFS: refusing boot because the verified partition was not found\n");
+ 		return 0;
+ 	}
++	uint64_t apfs_blocks = 0;
+ 	if (!fb_read(&disk_bio, 0, ufs_buffer, DISK_BYTES_PER_BLOCK) || memcmp(ufs_buffer + 32, "NXSB", 4) ||
+-	    *(uint32_t *)(ufs_buffer + 36) != DISK_BYTES_PER_BLOCK || *(uint64_t *)(ufs_buffer + 40) != DISK_ROOT_BLOCKS) {
++	    *(uint32_t *)(ufs_buffer + 36) != DISK_BYTES_PER_BLOCK ||
++	    (apfs_blocks = *(const uint64_t *)(ufs_buffer + 40)) < DISK_ROOT_MIN_BLOCKS ||
++	    apfs_blocks > DISK_ROOT_MAX_BLOCKS) {
+ 		print("Darwin UFS: missing or mismatched APFS root image\n");
+ 		return 0;
+ 	}
++	disk_root_blocks = apfs_blocks;
+ 	if (umi_disk_data) {
+ 		if (!umi_data_candidate || umi_data_candidate_size < 16 ||
+ 		    umi_data_candidate_size > PAYLOAD_MAX_SIZE - 0x100000ULL ||
+@@ -180,7 +186,7 @@
+ 	memset(&block_shared, 0, sizeof(block_shared));
+ 	block_bios[0] = &disk_bio;
+ 	memcpy(block_shared.part[0].name, "darwin_root", sizeof("darwin_root"));
+-	block_shared.part[0].blocks = DISK_ROOT_BLOCKS;
++	block_shared.part[0].blocks = disk_root_blocks;
+ 	block_shared.part[0].block_size = DISK_BYTES_PER_BLOCK;
+ 	block_shared.part[0].start_lba = DISK_FIRST;
+ 	block_shared.part[0].unit = 0;
+@@ -227,13 +233,13 @@
+ 	block_shared.buffer_pa = (uint64_t)(uintptr_t)block_buffer;
+ 	clean_dcache((uintptr_t)&block_shared, (uintptr_t)&block_shared + sizeof(block_shared));
+ 	block_enabled = 1;
+-	print("Darwin UFS: publishing %d read-only APFS blocks to XNU\n", DISK_ROOT_BLOCKS);
++	print("Darwin UFS: publishing %d read-only APFS blocks to XNU\n", disk_root_blocks);
+ }
+ 
+ static int
+ disk_stage_root(uint64_t address, uint64_t bytes)
+ {
+-	if (bytes != DISK_ROOT_BLOCKS * DISK_BYTES_PER_BLOCK) return 0;
++	if (bytes != disk_root_blocks * DISK_BYTES_PER_BLOCK) return 0;
+ 	for (uint64_t offset = 0; offset < bytes;) {
+ 		uint64_t n = bytes - offset;
+ 		if (n > BLOCK_BUFFER_SIZE) n = BLOCK_BUFFER_SIZE;

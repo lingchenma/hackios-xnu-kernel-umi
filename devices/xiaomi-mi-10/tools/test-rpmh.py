@@ -21,7 +21,9 @@ prelude = r'''
 typedef uintptr_t vm_offset_t;
 typedef unsigned long vm_size_t;
 typedef int lck_mtx_t;
+#ifndef __printflike
 #define __printflike(a,b)
+#endif
 static unsigned mutex_depth, writes;
 static bool mutex_busy, interrupts_on;
 static uint32_t mock_read(uintptr_t);

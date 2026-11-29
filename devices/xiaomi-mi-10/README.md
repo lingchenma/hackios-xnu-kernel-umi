@@ -121,6 +121,25 @@ The previous UMI kernel and userland history is retained by the integration merg
 
 第九版相对于手机原先的第八版仅更新蓝牙兼容库并加入原装按需 ReportCrash 作业，辅助卷 647 个条目全部读回一致。内核逐字节相同，功能启动参数相同。主机测试覆盖缺失目录、拒绝访问、符号链接和已有数据保护。
 
+## 系统文件选择器 · 2026-11-29
+
+在隔离实机上，用户已确认点击 TrollStore 的「Install IPA File」可以打开文件列表或「浏览」页面。修复前，同一入口提示「找不到请求的 app 扩展」。此前 `cap7` 的点按日志记录了 `UIDocumentPickerViewController` 在呈现远程视图时弹出警告。修复前的诊断在手机上读取扩展文件，并以 `mobile` 身份按标识符查询了 5 轮，每轮均得到下表结果。
+
+| 系统扩展 | 实机主程序 | 查询结果 | 同一框架内可查到的扩展 |
+|---|---|---|---|
+| `com.apple.DocumentManagerUICore.Service` | 5,578,544 字节，0755 | 0 条 | `AddTagsActionExtension` |
+| `com.apple.FileProvider.LocalStorage` | 8,981,616 字节，0755 | 0 条 | `FPSpotlightIndexer` |
+
+实机能读取 `extensions.plist` 中的 `com.apple.DocumentManager.Service` 扩展点定义，按此扩展点查询仍返回 0 条。只读扫描在 `/private/var/mobile/Containers/Data/InternalDaemon/<容器>/Library/Caches/` 找到了普通和 `SystemDataOnly` 两份 LaunchServices `.csstore`。此前清理脚本检查的四个目录均未覆盖这里。这两份缓存成为隔离对照的测试对象。修复前该轮 USB 日志接力超时，点按弹窗由用户确认，对应的 UIKit 日志来自此前的 `cap7`。
+
+镜像打包已修正框架内大扩展可执行文件的筛选。用原始 20F66 文件清单与改动前的 Git 版本比较，新增 5 个主程序，原先选中的文件全部保留。Mac 从现有 `system.apfs` 读回这 5 个扩展及 2 个对照扩展的主程序和 `Info.plist`，14 个文件与本地提取件逐字节一致。打包回归可运行 `python3 -m unittest discover -s sysimage -p test_select_system.py`。
+
+**隔离卷对照。** 空白内存卷缺少原生密码状态，系统在扩展查询前主动重启。随后以同一系统卷和原有 HFS 用户环境为只读底本，把所有数据卷写入转到 192 MiB 的内存写时复制层。在启动 `launchd` 之前，确认容器的 `MCMMetadataIdentifier` 为 `com.apple.lsd`，在副本中移开上述两份缓存（4,636,672 和 4,112,384 字节）。iOS 自行重新生成两份缓存。五轮查询中，`com.apple.DocumentManagerUICore.Service` 和对应扩展点均从 0 条恢复为 1 条，同框架对照仍为 1 条。两轮使用相同内核，同一原厂扩展点清单，原卷缓存保留。普通 `mobile` 客户端查询 `com.apple.FileProvider.LocalStorage` 仍返回 0，该扩展点限制查询宿主，单凭这个结果无法判断文件列表能否显示。用户又从原入口打开系统文件选择器，确认文件列表或「浏览」页面已经出现。验收在选择文件前结束。
+
+**已有数据卷的修复方式。** 使用补齐系统扩展的 20F66 系统镜像时，可在硬件镜像构建命令上显式加 `--refresh-document-picker`。启动工具核对系统版本和两个苹果扩展，按容器元数据定位 `com.apple.lsd`，以 `mobile` 身份把两个指定索引原样保存在该容器的 `.umi-document-picker-20F66-v1/`。已有备份的索引跳过，iOS 在原缓存目录建立新索引。新数据卷可由系统首次启动自行建库。主机测试覆盖备份、重复启动、中断后续跑和符号链接，实机隔离对照过程中未刷写分区。[构建工具](experimental/native-usb/tools/build-hardware-profile.py) · [缓存迁移测试](experimental/native-usb/tools/test-document-picker-refresh.py)
+
+此次诊断使用原版 `installcoordinationd`，日志仍有 `Code=45`，与扩展查询失败的因果关系尚未验证。25 个硬件与 USB 主机测试和 2 个打包、缓存迁移回归测试均已通过。RPMh 测试桩在 SDK 已定义 `__printflike` 时沿用系统定义，默认编译选项下通过。干净候选镜像的辅助卷共 649 个条目，均通过 APFS 读回校验。使用相同的写时复制加载器再次启动这份候选镜像，正式工具在实机报告缓存迁移完成。候选镜像不含临时探针。
+
 ## Source isolation
 
 All UMI implementations live here. Shared upstream sources in `drivers/`, `xnu/files/`,

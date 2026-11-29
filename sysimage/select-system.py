@@ -136,7 +136,7 @@ def mode_bits(text):
     return mode
 
 
-def wanted_file(path, size):
+def wanted_file(path, size, mode):
     if path.startswith('System/Library/LinguisticData/'):
         return path.startswith(LINGUISTIC_KEEP)
     lproj = re.search(r'/([^/]+)\.lproj/', path)
@@ -157,6 +157,10 @@ def wanted_file(path, size):
     if path.startswith(FRAMEWORKS):
         if re.search(r'/(XPCServices|Support|Helpers)/', path):
             return size <= 32 << 20 and not path.lower().endswith(('.png', '.car', '.loctable', '.caml'))
+        # Principal binaries live directly inside their extension bundles.
+        # Resources in the same directories follow the usual framework rules.
+        if mode & 0o111 and re.search(r'/PlugIns/[^/]+\.appex/[^/]+$', path):
+            return True
         if path.endswith('.car'):
             return size <= MAX_ASSET_CATALOG or path.startswith(BIG_CATALOGS)
         if path.endswith('.loctable'):
@@ -187,7 +191,7 @@ def main():
     chosen = set()
     for path, (mode, uid, gid, target, size) in meta.items():
         if stat.S_ISREG(mode):
-            keep = wanted_file(path, size)
+            keep = wanted_file(path, size, mode)
         elif stat.S_ISLNK(mode):
             # a symlink costs nothing: keep every one that lives where we take anything at all
             keep = '/' not in path or path.startswith(WHOLE) and not path.startswith(SKIP_PREFIX)

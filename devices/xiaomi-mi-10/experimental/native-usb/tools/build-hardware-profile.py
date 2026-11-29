@@ -135,7 +135,7 @@ def check_apfs(image, tree, check_tools):
         sys.argv = args
 
 
-def make_helper(full, paired, tmp, check_tools, sdk, crash_reports=False, inspect_screen_time=False):
+def make_helper(full, paired, tmp, check_tools, sdk, crash_reports=False, inspect_screen_time=False, refresh_document_picker=False):
     sys.path.insert(0, str(APFS))
     records = disk_records(full, tmp / "hardware-input")
     current = disk_records(paired, tmp / "usb-input")
@@ -190,7 +190,15 @@ def make_helper(full, paired, tmp, check_tools, sdk, crash_reports=False, inspec
     launch = 'exec /sbin/launchd.ios\n'
     require(commands.count(launch) == 1, 'unexpected init startup commands')
     option = ' --inspect-database' if inspect_screen_time else ''
-    rc.write_text(commands.replace(launch, f'/redwood/{program}{option}\n/redwood/{sg_program}\n' + launch))
+    before_launch = f'/redwood/{program}{option}\n/redwood/{sg_program}\n'
+    if refresh_document_picker:
+        picker = 'bin/refresh-document-picker'
+        subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64-apple-ios16.5',
+                        '-isysroot', sdk, '-Wall', '-Wextra', '-Werror', '-fobjc-arc', '-framework', 'Foundation',
+                        HERE / 'refresh-document-picker.m', '-o', dest / picker], check=True)
+        records[picker] = (f'100755\t0\t0\t{picker}', dest, stat.S_IFREG | 0o755, [])
+        before_launch += f'/redwood/{picker}\n'
+    rc.write_text(commands.replace(launch, before_launch + launch))
     if crash_reports:
         job_path = 'LaunchDaemons/com.apple.ReportCrash.plist'
         system = REPO / 'sysimage/rootfs'
@@ -288,7 +296,7 @@ def merged_args(hardware, paired):
     return (' '.join(f'{k}={v}' for k, v in result.items()) + '\0').encode()
 
 
-def build(archive, tmp, output, battery_kernel=None, crash_reports=False, inspect_screen_time=False):
+def build(archive, tmp, output, battery_kernel=None, crash_reports=False, inspect_screen_time=False, refresh_document_picker=False):
     native = archive / 'umi-native-xdci.ezTjFC'
     full = archive / 'umi-darwin-data.679sy6/baseline-helper'
     paired = native / 'helper-secitem-preflight-105'
@@ -309,12 +317,17 @@ def build(archive, tmp, output, battery_kernel=None, crash_reports=False, inspec
         disk = src.with_suffix('.apfs')
         require(disk.read_bytes() == embedded, 'helper does not match archived image')
     helper, missing = make_helper(full.with_suffix('.apfs'), paired.with_suffix('.apfs'), tmp, tools,
-                                  archive / 'ios-sdks/iPhoneOS16.5.sdk', crash_reports, inspect_screen_time)
+                                  archive / 'ios-sdks/iPhoneOS16.5.sdk', crash_reports, inspect_screen_time, refresh_document_picker)
     source = native / 'loader.c'
     require(sha(source.read_bytes()) == '7b0cf8c13e3e3f5d047e5b14c8c8ced820e1736d7777071d85ebc756b2bfa1e4',
             'different loader ownership revision')
     shutil.copyfile(source, tmp / 'loader.c')
     subprocess.run(['patch', '-p1', '-i', HERE.parent / 'patches/loader-hardware-cmdline.patch'], cwd=tmp, check=True)
+    disk_menu = native / 'ufs-disk-menu.c'
+    require(sha(disk_menu.read_bytes()) == '01a076fb6de241cf15e05b99a7cb3c7b9729d74cbd35decc3cfd484ac62bccc3',
+            'different ufs-disk-menu revision')
+    shutil.copyfile(disk_menu, tmp / 'ufs-disk-menu.c')
+    subprocess.run(['patch', '-p1', '-i', HERE.parent / 'patches/ufs-disk-menu-root-blocks.patch'], cwd=tmp, check=True)
     obj = tmp / 'loader.obj'
     efi = tmp / 'loader.efi'
     subprocess.run(['clang', '--target=aarch64-unknown-windows', '-ffreestanding', '-fno-builtin',
@@ -360,6 +373,8 @@ def build(archive, tmp, output, battery_kernel=None, crash_reports=False, inspec
         audit['stock_crash_reporter'] = True
     if inspect_screen_time:
         audit['screen_time_db_metadata'] = True
+    if refresh_document_picker:
+        audit['document_picker_cache_refresh'] = True
     output.with_suffix('.json').write_text(json.dumps(audit, indent=2) + '\n')
     print(f'Verified {output}, XNUP payload {len(packed):,} bytes')
 
@@ -374,6 +389,8 @@ if __name__ == '__main__':
                         help='include the stock on-demand ReportCrash job in a Bluetooth diagnostic boot')
     parser.add_argument('--inspect-screen-time-store', action='store_true',
                         help='check Screen Time file metadata and SQLite header before launchd starts')
+    parser.add_argument('--refresh-document-picker', action='store_true',
+                        help='back up the two derived LaunchServices caches once before booting the updated 20F66 image')
     args = parser.parse_args()
     out = args.output.resolve()
     if out.exists() or out.with_suffix('.json').exists():
@@ -381,4 +398,4 @@ if __name__ == '__main__':
     os.umask(0o077)
     with tempfile.TemporaryDirectory(dir=out.parent) as scratch:
         build(args.archive.resolve(), Path(scratch), out, args.battery_kernel, args.bluetooth_crash_reports,
-              args.inspect_screen_time_store)
+              args.inspect_screen_time_store, args.refresh_document_picker)
