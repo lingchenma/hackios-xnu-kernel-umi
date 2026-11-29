@@ -21,16 +21,19 @@ fixture = r'''
 #include "../sys/umi_sdx55_cell_status.h"
 #define sdx55_status_lost(service) ((void)0)
 #define hakios_tl(...) ((void)0)
+#define printf(...) ((void)0)
 static uint32_t umi_sdx55_dms_node = 3;
 ''' + route + r'''
 struct umi_mhi { bool poisoned; };
-static void sdx55_voice_begin(void) {}
+static unsigned voice_begins, voice_finishes, sms_finishes;
+static void sdx55_voice_begin(void) { voice_begins++; }
 static void sdx55_voice_tick(struct umi_mhi *host) {(void)host;}
-static void sdx55_voice_finish(struct umi_mhi *host) {(void)host;}
+static void sdx55_voice_finish(struct umi_mhi *host) {(void)host; voice_finishes++;}
 static void sdx55_sms_tick(struct umi_mhi *host) {(void)host;}
-static void sdx55_sms_finish(struct umi_mhi *host) {(void)host;}
+static void sdx55_sms_finish(struct umi_mhi *host) {(void)host; sms_finishes++;}
 static struct { unsigned subscription; } sms_worker;
-static struct { unsigned nas_subscription; } cell_view;
+static struct { unsigned nas_subscription; uint8_t present_mask; } cell_view;
+static int hotplug_polls, transient_reg_fail;
 #define lck_mtx_lock(lock) ((void)0)
 #define lck_mtx_unlock(lock) ((void)0)
 static unsigned cc_starts, cc_stops;
@@ -59,7 +62,8 @@ static void sdx55_data_state(enum umi_sdx55_data_state state) {
 }
 static int umi_sdx55_poll_loc(struct umi_mhi *h, unsigned ms) {
     now++;
-    if (ms==100 && !sdx55_data_enabled()) {
+    if (hotplug_polls > 0 && --hotplug_polls == 0) { card = 1; cell_view.present_mask = 1; }
+    if (ms==100 && !sdx55_data_enabled() && fail != 9) {
         assert(sdx55_radio.state==UMI_DATA_OFF && starts==1 && stops==1);
         sdx55_radio.enabled=1;
     }
@@ -79,6 +83,13 @@ static int sdx55_read_cell_service(struct umi_mhi *h, const struct sdx55_cell_en
     if (ep->service == (unsigned)initial_transient) {
         initial_transient=0; sdx55_query.service_error=74; return EIO;
     }
+    if (ep->service == 11) {
+        memset(&sdx55_query.cell, 0, sizeof(sdx55_query.cell));
+        sdx55_query.cell.present_cards = card ? 1 : 0;
+        if (card) sdx55_query.cell.gw[0] = (struct sdx55_gw_app){.slot = 0, .card_state = 1, .app_type = 2, .app_state = 7};
+        cell_view.present_mask = card ? 1 : 0;
+        return 0;
+    }
     sdx55_query.wan = current; sdx55_query.wan.connection_status = busy ? 2 : 1; return 0;
 }
 static int sdx55_program_format(struct umi_mhi *h, const struct sdx55_cell_endpoint *ep, const struct sdx55_wan_status *s) {
@@ -88,12 +99,15 @@ static int sdx55_program_format(struct umi_mhi *h, const struct sdx55_cell_endpo
 static int sdx55_wait_registration(struct umi_mhi *h, const struct sdx55_data_routes *routes, unsigned *provisioned) {
     assert(!*provisioned);
     if (fail == 6) replace(CELL_WDS,true);
+    if (transient_reg_fail) { transient_reg_fail--; return ETIMEDOUT; }
     return card ? 0 : ENODEV;
 }
 static int sdx55_cell_command(struct umi_mhi *h, const struct sdx55_cell_endpoint *ep,
     uint16_t msg,uint32_t handle,const struct sdx55_wan_status *format) {
     assert(ep->service==1 && sdx55_cell_endpoint_current(ep));
-    if(msg==SDX55_WDS_START){assert(sdx55_packets.routes);starts++;assert(card);if(fail==2)return ETIMEDOUT;sdx55_query.wds.handle=42;
+    if(msg==SDX55_WDS_START){assert(sdx55_packets.routes);starts++;assert(card);
+        if(fail==2 || (fail==9 && starts==1))return ETIMEDOUT;
+        sdx55_query.wds.handle=42;
         if(fail==8 && starts==1) sdx55_radio.enabled=0;
     }
     if(msg==SDX55_WDS_SETTINGS){assert(sdx55_packets.routes);if(fail==3)return EIO;sdx55_query.wds.address=1234;}
@@ -112,7 +126,7 @@ static int sdx55_move_packets(struct umi_mhi *h,uint64_t deadline,const struct s
             now = 61000; /* The user can still toggle data after the old 600-second limit. */
             sdx55_radio.enabled = 0;
         } else {
-            assert(now > 60000);
+            if (fail != 9) assert(now > 60000);
             stopping = true;
         }
     } else if (fail==7 && starts==1) sdx55_radio.enabled=0;
@@ -174,6 +188,21 @@ static void interactive_runtime(bool timed) {
     assert(starts==expected_bearers && stops==expected_bearers);
     assert(net_up==expected_bearers && net_down==expected_bearers);
 }
+static void interactive_hotplug_and_wds_recovery(void) {
+    struct umi_mhi host = {0};
+    for (unsigned i=0;i<4;i++) sdx55_cell_announce(4,sdx55_services[i].service,1,3,52+i);
+    current = (struct sdx55_wan_status){.link_layer=2,.uplink=0,.downlink=0};
+    card = 0; cell_view.present_mask = 0; busy = 0; fail = 9;
+    hotplug_polls = 5; transient_reg_fail = 1;
+    starts = stops = net_up = net_down = closed = sets = now = 0;
+    voice_begins = voice_finishes = sms_finishes = 0;
+    cc_starts = cc_stops = 0; stopping = false;
+    opt_call = 1; opt_interactive = true; opt_timed = false;
+    assert(umi_sdx55_cell_session(&host) == 0);
+    assert(stopping && cc_starts == 1 && cc_stops == 1);
+    assert(voice_begins == 1 && voice_finishes == 1 && sms_finishes == 1);
+    assert(starts == 2 && stops == 1 && net_up == 1 && net_down == 1 && closed == 1);
+}
 int main(void) {
     assert(run(0,0,0)==ENODEV && !starts && !stops && !net_up && !sets && closed==1);
     assert(run(1,0,0)==0 && starts==1 && stops==1 && net_up==1 && net_down==1 && closed==1);
@@ -190,6 +219,7 @@ int main(void) {
     snapshot_retry(11); snapshot_retry(3);
     interactive_runtime(true);
     interactive_runtime(false);
+    interactive_hotplug_and_wds_recovery();
 }
 '''
 with tempfile.TemporaryDirectory() as directory:

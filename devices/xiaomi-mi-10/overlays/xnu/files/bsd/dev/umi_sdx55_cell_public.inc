@@ -11,9 +11,17 @@ sdx55_status_store(struct umi_sdx55_cell_snapshot next)
 	bool changed = memcmp(&cell_view, &next, sizeof(next)) != 0;
 	cell_view = next;
 	lck_mtx_unlock(&cell_status_lock);
-	if (changed) hakios_tl("UMI SDX55: cell snapshot gen=%u active=%u valid=%#x present=%#x ready=%#x NAS=%u PS=%u WDS=%u\n",
-	    next.generation, next.active, next.valid, next.present_mask, next.ready_mask,
-	    next.registration, next.ps_attach, next.wds_status);
+	if (changed) {
+		hakios_tl("UMI SDX55: cell snapshot gen=%u active=%u valid=%#x present=%#x ready=%#x NAS=%u PS=%u WDS=%u\n",
+		    next.generation, next.active, next.valid, next.present_mask, next.ready_mask,
+		    next.registration, next.ps_attach, next.wds_status);
+#ifdef KERNEL
+		printf("UMI SDX55: cell snapshot gen=%u active=%u valid=%#x present=%#x ready=%#x NAS=%u PS=%u WDS=%u sub=%u/%u\n",
+		    next.generation, next.active, next.valid, next.present_mask, next.ready_mask,
+		    next.registration, next.ps_attach, next.wds_status,
+		    next.nas_subscription, next.wds_subscription);
+#endif
+	}
 }
 
 static void

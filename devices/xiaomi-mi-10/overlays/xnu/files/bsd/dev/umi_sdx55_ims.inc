@@ -108,6 +108,9 @@ sdx55_ims_dcm_complete(struct umi_mhi *host, const uint8_t *ip)
 	}
 	int error = sdx55_ims_dcm_send(host, &ims_dcm.origin, true, ip ? 0 : 13, ip ? text : NULL);
 	hakios_tl("UMI SDX55: IMS DCM activation indication IPv6=%d errno=%d\n", ip != NULL, error);
+#ifdef KERNEL
+	printf("UMI SDX55: IMS DCM activation indication IPv6=%d errno=%d\n", ip != NULL, error);
+#endif
 	ims_dcm.awaiting_address = false;
 	if (!ip || error) sdx55_ims_dcm_close(host);
 }

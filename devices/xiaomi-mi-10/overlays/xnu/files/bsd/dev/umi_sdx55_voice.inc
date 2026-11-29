@@ -55,8 +55,14 @@ sdx55_voice_publish(unsigned state, int error, unsigned qmi_error, const struct 
 		voice_view.call_mode = call->mode;
 	}
 	lck_mtx_unlock(&cell_status_lock);
-	if (changed) hakios_tl("UMI SDX55: voice state=%u errno=%d qmi=%u end=%u type=%u mode=%u\n",
-	    state, error, qmi_error, call ? call->reason : 0, call ? call->type : 0, call ? call->mode : 0);
+	if (changed) {
+		hakios_tl("UMI SDX55: voice state=%u errno=%d qmi=%u end=%u type=%u mode=%u\n",
+		    state, error, qmi_error, call ? call->reason : 0, call ? call->type : 0, call ? call->mode : 0);
+#ifdef KERNEL
+		printf("UMI SDX55: voice state=%u errno=%d qmi=%u end=%u type=%u mode=%u\n",
+		    state, error, qmi_error, call ? call->reason : 0, call ? call->type : 0, call ? call->mode : 0);
+#endif
+	}
 }
 
 static void
@@ -198,8 +204,14 @@ sdx55_voice_ims(struct umi_mhi *host)
 	voice_view.ims_voice = voice;
 	voice_view.ims_technology = technology;
 	lck_mtx_unlock(&cell_status_lock);
-	if (changed) hakios_tl("UMI SDX55: IMS subscription=%u registration=%u voice=%u technology=%u registration_error=%u\n",
-	    voice_worker.subscription, registration, voice, technology, reason);
+	if (changed) {
+		hakios_tl("UMI SDX55: IMS subscription=%u registration=%u voice=%u technology=%u registration_error=%u\n",
+		    voice_worker.subscription, registration, voice, technology, reason);
+#ifdef KERNEL
+		printf("UMI SDX55: IMS subscription=%u registration=%u voice=%u technology=%u registration_error=%u\n",
+		    voice_worker.subscription, registration, voice, technology, reason);
+#endif
+	}
 	clock_interval_to_deadline(12, NSEC_PER_SEC, &voice_worker.ims_after);
 }
 
@@ -350,10 +362,15 @@ sdx55_voice_begin(void)
 	uint32_t option = 0;
 	if (!PE_parse_boot_argn("sdx55_voice", &option, sizeof(option)) || option != 1) return;
 	voice_worker.armed = true;
+	voice_worker.poll_after = 0;
+	voice_worker.ims_after = 0;
 	lck_mtx_lock(&cell_status_lock);
 	voice_worker.subscription = cell_view.nas_subscription;
 	voice_view.subscription = voice_worker.subscription;
 	lck_mtx_unlock(&cell_status_lock);
+#ifdef KERNEL
+	printf("UMI SDX55: voice armed sub=%u\n", voice_worker.subscription);
+#endif
 }
 
 static void

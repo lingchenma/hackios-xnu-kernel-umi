@@ -4,6 +4,7 @@
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <os/log.h>
 #include <sys/sysctl.h>
 #include <sys/umi_sdx55_cell_status.h>
 #include <sys/umi_sdx55_voice.h>
@@ -16,6 +17,7 @@ static NSString *localized(NSString *english, NSString *chinese)
 
 static void diagnostic(const char *message)
 {
+    os_log(OS_LOG_DEFAULT, "%{public}s", message);
     int fd = open("/dev/console", O_WRONLY);
     if (fd < 0) return;
     (void)write(fd, message, strlen(message));

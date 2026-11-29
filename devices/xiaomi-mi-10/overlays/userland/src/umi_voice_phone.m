@@ -3,6 +3,7 @@
 #import <objc/runtime.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <os/log.h>
 #include <sys/sysctl.h>
 #include <sys/umi_sdx55_voice.h>
 #include <unistd.h>
@@ -15,6 +16,7 @@ static NSString *voice_text(NSString *english, NSString *chinese)
 
 void umi_voice_diagnostic(const char *message)
 {
+    os_log(OS_LOG_DEFAULT, "%{public}s", message);
     int fd = open("/dev/console", O_WRONLY);
     if (fd < 0) return;
     (void)write(fd, message, strlen(message));

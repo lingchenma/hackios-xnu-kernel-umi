@@ -42,6 +42,11 @@ extern uint64_t kvtophys(vm_offset_t);
 extern unsigned int pmap_cache_attributes(ppnum_t);
 extern void pmap_set_cache_attributes(ppnum_t, unsigned int);
 extern void hakios_tl(const char *, ...) __printflike(1, 2);
+#ifdef KERNEL
+#define umi_sdx55_klog(fmt, ...) do { hakios_tl(fmt, ##__VA_ARGS__); printf(fmt, ##__VA_ARGS__); } while (0)
+#else
+#define umi_sdx55_klog(fmt, ...) hakios_tl(fmt, ##__VA_ARGS__)
+#endif
 #include "umi_sdx55_cell_public.inc"
 static struct umi_sdx55_radio_snapshot sdx55_radio = {
 	.size = sizeof(sdx55_radio), .version = UMI_SDX55_RADIO_VERSION, .rsrp = INT32_MIN
@@ -60,6 +65,7 @@ static void
 sdx55_data_state(enum umi_sdx55_data_state state)
 {
 	lck_mtx_lock(&cell_status_lock);
+	enum umi_sdx55_data_state prev = sdx55_radio.state;
 	if (state == UMI_DATA_UNAVAILABLE) {
 		sdx55_radio.enabled = sdx55_radio.rat = 0;
 		sdx55_radio.rsrp = INT32_MIN;
@@ -71,6 +77,11 @@ sdx55_data_state(enum umi_sdx55_data_state state)
 	sdx55_radio.state = state;
 	lck_mtx_unlock(&cell_status_lock);
 	hakios_tl("UMI SDX55: mobile data state=%u\n", state);
+#ifdef KERNEL
+	if (prev != state)
+		printf("UMI SDX55: mobile data state %u -> %u (enabled=%u)\n",
+		    prev, state, sdx55_data_enabled());
+#endif
 }
 
 extern void loader_return(void);
@@ -2605,8 +2616,14 @@ sdx55_refresh_radio(struct umi_mhi *host, const struct sdx55_cell_endpoint *nas)
 	strlcpy(sdx55_radio.plmn, rat ? plmn : "", sizeof(sdx55_radio.plmn));
 	strlcpy(sdx55_radio.operator_name, rat ? name : "", sizeof(sdx55_radio.operator_name));
 	lck_mtx_unlock(&cell_status_lock);
-	if (changed) hakios_tl("UMI SDX55: radio generation=%u RSRP=%d PLMN=%s description=%u (NAS NR=%u LTE=%u legacy=%u)\n",
-	    rat, rsrp, rat ? plmn : "", rat && name[0], system.nr_service, system.lte_service, serving.registration);
+	if (changed) {
+		hakios_tl("UMI SDX55: radio generation=%u RSRP=%d PLMN=%s description=%u (NAS NR=%u LTE=%u legacy=%u)\n",
+		    rat, rsrp, rat ? plmn : "", rat && name[0], system.nr_service, system.lte_service, serving.registration);
+#ifdef KERNEL
+		printf("UMI SDX55: radio gen=%u RSRP=%d PLMN=%s name=%u (NR=%u LTE=%u reg=%u)\n",
+		    rat, rsrp, rat ? plmn : "", rat && name[0], system.nr_service, system.lte_service, serving.registration);
+#endif
+	}
 }
 
 #include "umi_sdx55_ims.inc"
@@ -2650,6 +2667,10 @@ sdx55_move_packets(struct umi_mhi *host, uint64_t deadline, const struct sdx55_d
 	sdx55_packets.network_ready = false;
 	hakios_tl("UMI SDX55: en1 QMAP IPv4 TX=%u RX=%u dropped=%u errno=%d\n",
 	    sdx55_packets.tx, sdx55_packets.rx, sdx55_packets.dropped, error);
+#ifdef KERNEL
+	printf("UMI SDX55: en1 QMAP IPv4 TX=%u RX=%u dropped=%u errno=%d\n",
+	    sdx55_packets.tx, sdx55_packets.rx, sdx55_packets.dropped, error);
+#endif
 	return error;
 }
 
@@ -2692,6 +2713,9 @@ sdx55_wait_registration(struct umi_mhi *host, const struct sdx55_data_routes *ro
 					/* Clean up even if the modem acted and its reply was lost. */
 					if (!start || start == ETIMEDOUT) *provisioned = slot;
 					hakios_tl("UMI SDX55: UIM activate slot=%u errno=%d\n", slot, start);
+#ifdef KERNEL
+					printf("UMI SDX55: UIM activate slot=%u errno=%d\n", slot, start);
+#endif
 					if (start && start != ETIMEDOUT) return start;
 					clock_interval_to_deadline(60, NSEC_PER_SEC, &deadline);
 				}
@@ -2700,6 +2724,10 @@ sdx55_wait_registration(struct umi_mhi *host, const struct sdx55_data_routes *ro
 			    bound_app != app.app_index || bound_type != app.app_type)) {
 				hakios_tl("UMI SDX55: bound UIM application lost/changed subscription=%u slot=%u app=%u\n",
 				    bound, bound_slot, bound_app);
+#ifdef KERNEL
+				printf("UMI SDX55: bound UIM application lost/changed subscription=%u slot=%u app=%u\n",
+				    bound, bound_slot, bound_app);
+#endif
 				return ENXIO;
 			}
 			/* Early boot may report all slots empty while UIM enumerates the card. */
@@ -2716,6 +2744,9 @@ sdx55_wait_registration(struct umi_mhi *host, const struct sdx55_data_routes *ro
 				/* Allow a full registration window even for a late-enumerating SIM. */
 				clock_interval_to_deadline(60, NSEC_PER_SEC, &deadline);
 				hakios_tl("UMI SDX55: cellular NAS/WDS client subscription=%u\n", bound);
+#ifdef KERNEL
+				printf("UMI SDX55: cellular NAS/WDS client subscription=%u\n", bound);
+#endif
 			}
 		}
 		if (!error) {
@@ -2734,6 +2765,9 @@ sdx55_wait_registration(struct umi_mhi *host, const struct sdx55_data_routes *ro
 				requested_registration = true;
 				int start = sdx55_cell_command(host, &nas, SDX55_NAS_REGISTER_AUTO, 0, NULL);
 				hakios_tl("UMI SDX55: NAS automatic registration errno=%d\n", start);
+#ifdef KERNEL
+				printf("UMI SDX55: NAS automatic registration errno=%d\n", start);
+#endif
 			}
 		}
 		if (error && error != EAGAIN && !(error == EIO && sdx55_radio_initializing(sdx55_query.service_error))) return error;
@@ -2742,14 +2776,29 @@ sdx55_wait_registration(struct umi_mhi *host, const struct sdx55_data_routes *ro
 	} while (mach_absolute_time() < deadline);
 	hakios_tl("UMI SDX55: cellular registration timeout UIM_samples=%u last_empty=%u card_or_error_seen=%u bound=%u\n",
 	    samples, still_empty, saw_card, bound);
+#ifdef KERNEL
+	printf("UMI SDX55: registration timeout samples=%u empty=%u card=%u bound=%u reg=%u ps=%u\n",
+	    samples, still_empty, saw_card, bound, sdx55_query.cell.registration, sdx55_query.cell.ps_attach);
+#endif
 	if (!bound && last_card_status.present_cards) {
 		for (unsigned slot = 0; slot < 2 && slot < last_card_status.cards; slot++) {
 			const typeof(last_card_status.slots[0]) *s = &last_card_status.slots[slot];
 			hakios_tl("UMI SDX55: UIM logical_slot=%u card_state=%u card_error=%u UPIN_state=%u\n",
 			    slot, s->card_state, s->card_error, s->upin_state);
-			for (unsigned i = 0; i < s->applications && i < sizeof(s->app)/sizeof(s->app[0]); i++)
+#ifdef KERNEL
+			printf("UMI SDX55: UIM slot=%u state=%u err=%u UPIN=%u apps=%u gw=%d/%d\n",
+			    slot, s->card_state, s->card_error, s->upin_state, s->applications,
+			    last_card_status.gw[0].slot == UINT8_MAX ? -1 : (int)last_card_status.gw[0].slot,
+			    last_card_status.gw[1].slot == UINT8_MAX ? -1 : (int)last_card_status.gw[1].slot);
+#endif
+			for (unsigned i = 0; i < s->applications && i < sizeof(s->app)/sizeof(s->app[0]); i++) {
 				hakios_tl("UMI SDX55: UIM logical_slot=%u app=%u type=%u state=%u UPIN_replaces=%u PIN1_state=%u\n",
 				    slot, i, s->app[i].type, s->app[i].state, s->app[i].upin_replaces, s->app[i].pin1_state);
+#ifdef KERNEL
+				printf("UMI SDX55: UIM slot=%u app=%u type=%u state=%u pin1=%u\n",
+				    slot, i, s->app[i].type, s->app[i].state, s->app[i].pin1_state);
+#endif
+			}
 		}
 		int config = sdx55_cell_command(host, &sdx55_services[CELL_UIM], SDX55_UIM_GET_CONFIGURATION, 0, NULL);
 		if (!config) hakios_tl("UMI SDX55: UIM auto_selection=%u halt_subscription=%u\n",
@@ -2795,19 +2844,30 @@ sdx55_data_bearer(struct umi_mhi *host, uint64_t deadline, const struct sdx55_da
 	uint32_t handle = 0;
 	error = sdx55_cell_command(host, wds, SDX55_WDS_START, 0, NULL);
 	if (!error) handle = sdx55_query.wds.handle;
-	else if (sdx55_query.wds.has_call_end || sdx55_query.wds.has_verbose) {
+	else {
 		const struct sdx55_wds_result *v = &sdx55_query.wds;
 		hakios_tl("UMI SDX55: WDS call end=%d verbose_type=%d reason=%d\n",
 		    v->has_call_end ? (int)v->call_end : -1,
 		    v->has_verbose ? (int)v->verbose_type : -1, (int)v->verbose_reason);
+#ifdef KERNEL
+		printf("UMI SDX55: WDS START errno=%d end=%d vtype=%d vreason=%d\n", error,
+		    v->has_call_end ? (int)v->call_end : -1,
+		    v->has_verbose ? (int)v->verbose_type : -1, (int)v->verbose_reason);
+#endif
 	}
 	if (!error && !sdx55_data_routes_current(routes)) error = ENXIO;
 	if (!error && sdx55_data_enabled()) {
 		error = sdx55_cell_command(host, wds, SDX55_WDS_SETTINGS, 0, NULL);
+#ifdef KERNEL
+		if (error) printf("UMI SDX55: WDS SETTINGS errno=%d\n", error);
+#endif
 		if (!error && !sdx55_data_routes_current(routes)) error = ENXIO;
 		if (!error && sdx55_data_enabled()) {
 			const struct sdx55_wds_result *v = &sdx55_query.wds;
 			error = umi_sdx55_net_up(v->address, v->netmask, v->gateway, v->dns1, v->dns2, v->mtu);
+#ifdef KERNEL
+			printf("UMI SDX55: en1 up errno=%d mtu=%u\n", error, v->mtu);
+#endif
 			if (!error) {
 				sdx55_data_state(UMI_DATA_ON);
 				error = sdx55_move_packets(host, deadline, routes, nas);
@@ -2846,64 +2906,133 @@ sdx55_run_data_call(struct umi_mhi *host, unsigned seconds)
 	struct sdx55_wan_status wanted = sdx55_wda_stock_format();
 	const struct sdx55_cell_endpoint nas = sdx55_services[CELL_NAS];
 	unsigned provisioned = 0;
+	bool change = false, wds_bound = false;
+	int ready = 0;
+
+wait_registration:
 	sdx55_data_state(UMI_DATA_CONNECTING);
-	int ready = sdx55_wait_registration(host, &routes, &provisioned);
+	ready = sdx55_wait_registration(host, &routes, &provisioned);
 	if (!ready && !sdx55_data_routes_current(&routes)) ready = ENXIO;
-	while ((ready == ENODEV || ready == ETIMEDOUT) && seconds == 0 && !sdx55_stop_requested()) {
+	while (seconds == 0 && !sdx55_stop_requested() && !host->poisoned &&
+	    (ready == ENODEV || ready == ETIMEDOUT || ready == ENXIO || ready == EIO || ready == EBUSY)) {
+		if (!sdx55_data_routes_current(&routes) || !sdx55_cell_endpoint_current(&nas)) {
+			ready = ENXIO;
+			break;
+		}
 		lck_mtx_lock(&cell_status_lock);
 		uint8_t present_mask = cell_view.present_mask;
 		lck_mtx_unlock(&cell_status_lock);
-		if (present_mask) break;
-		/* Keep cell_view active and CommCenter attached across empty-SIM interactive boots. */
+		/* Keep cell_view active and CommCenter attached across empty-SIM or transient hot-plug states. */
 		sdx55_data_state(UMI_DATA_OFF);
-		hakios_tl("UMI SDX55: no SIM present; keeping cellular snapshot active until shutdown or card insert\n");
-		bool saw_card = false;
-		uint64_t next_uim = 0;
-		while (!sdx55_stop_requested()) {
-			if (!sdx55_data_routes_current(&routes) || !sdx55_cell_endpoint_current(&nas)) {
-				ready = ENXIO;
-				break;
+		if (!present_mask) {
+			if (provisioned && !host->poisoned) {
+				(void)sdx55_cell_command(host, &sdx55_services[CELL_UIM],
+				    SDX55_UIM_PROVISION, provisioned | SDX55_UIM_DEACTIVATE, NULL);
+				provisioned = 0;
 			}
-			if (mach_absolute_time() >= next_uim) {
-				int uim_err = sdx55_read_cell_service(host, &sdx55_services[CELL_UIM]);
-				if (!uim_err && sdx55_query.cell.present_cards) {
-					saw_card = true;
+			hakios_tl("UMI SDX55: no SIM present; keeping cellular snapshot active until shutdown or card insert\n");
+#ifdef KERNEL
+			printf("UMI SDX55: no SIM present; keeping cellular snapshot active until shutdown or card insert\n");
+#endif
+			bool saw_card = false;
+			uint64_t next_uim = 0;
+			while (!sdx55_stop_requested()) {
+				if (!sdx55_data_routes_current(&routes) || !sdx55_cell_endpoint_current(&nas)) {
+					ready = ENXIO;
 					break;
 				}
-				clock_interval_to_deadline(2, NSEC_PER_SEC, &next_uim);
+				if (mach_absolute_time() >= next_uim) {
+					int uim_err = sdx55_read_cell_service(host, &sdx55_services[CELL_UIM]);
+					if (!uim_err && sdx55_query.cell.present_cards) {
+						saw_card = true;
+						break;
+					}
+					clock_interval_to_deadline(2, NSEC_PER_SEC, &next_uim);
+				}
+				int poll_err = umi_sdx55_poll_loc(host, 200);
+				if (poll_err) {
+					ready = poll_err;
+					break;
+				}
 			}
-			int poll_err = umi_sdx55_poll_loc(host, 200);
-			if (poll_err) {
-				ready = poll_err;
+			if (!saw_card) {
+				if (sdx55_stop_requested() && (ready == ENODEV || ready == ETIMEDOUT)) ready = 0;
 				break;
 			}
-		}
-		if (!saw_card) {
-			if (sdx55_stop_requested() && (ready == ENODEV || ready == ETIMEDOUT)) ready = 0;
-			break;
+		} else {
+#ifdef KERNEL
+			printf("UMI SDX55: SIM present (mask=%#x) registration errno=%d; retrying in 5s\n",
+			    present_mask, ready);
+#endif
+			uint64_t retry_at;
+			clock_interval_to_deadline(5, NSEC_PER_SEC, &retry_at);
+			while (!sdx55_stop_requested() && mach_absolute_time() < retry_at) {
+				if (!sdx55_data_routes_current(&routes) || !sdx55_cell_endpoint_current(&nas)) {
+					ready = ENXIO;
+					goto reg_done;
+				}
+				int poll_err = umi_sdx55_poll_loc(host, 200);
+				if (poll_err) {
+					ready = poll_err;
+					goto reg_done;
+				}
+			}
+			if (sdx55_stop_requested()) {
+				ready = 0;
+				break;
+			}
 		}
 		sdx55_data_state(UMI_DATA_CONNECTING);
 		ready = sdx55_wait_registration(host, &routes, &provisioned);
 		if (!ready && !sdx55_data_routes_current(&routes)) ready = ENXIO;
 	}
-	if (ready) hakios_tl("UMI SDX55: data call gated before WDS START errno=%d\n", ready);
+reg_done:
+	if (ready) {
+		hakios_tl("UMI SDX55: data call gated before WDS START errno=%d\n", ready);
+#ifdef KERNEL
+		printf("UMI SDX55: data call gated before WDS START errno=%d\n", ready);
+#endif
+	}
 	error = ready;
 	/* Recheck the selected WDS subscription before changing its data path. */
-	if (!error) error = sdx55_read_cell_service(host, wds);
-	if (!error && sdx55_query.wan.connection_status != 1) error = EBUSY;
-	bool change = !error && !sdx55_wda_format_equal(&saved, &wanted);
-	if (change) error = sdx55_program_format(host, &routes.wda, &wanted);
-	if (!error) error = sdx55_cell_command(host, wds, SDX55_WDS_BIND_MUX, 0, NULL);
-	if (!error) error = sdx55_cell_command(host, wds, SDX55_WDS_SET_FAMILY, 0, NULL);
-	if (!error && !sdx55_data_routes_current(&routes)) error = ENXIO;
-	uint64_t deadline = UINT64_MAX, refresh = 0;
+	if (!error && !wds_bound) {
+		error = sdx55_read_cell_service(host, wds);
+		if (!error && sdx55_query.wan.connection_status != 1) error = EBUSY;
+		bool need_change = !error && !sdx55_wda_format_equal(&saved, &wanted);
+		if (need_change) {
+			change = true;
+			error = sdx55_program_format(host, &routes.wda, &wanted);
+		}
+		if (!error) error = sdx55_cell_command(host, wds, SDX55_WDS_BIND_MUX, 0, NULL);
+		if (!error) error = sdx55_cell_command(host, wds, SDX55_WDS_SET_FAMILY, 0, NULL);
+		if (!error && !sdx55_data_routes_current(&routes)) error = ENXIO;
+		if (!error) wds_bound = true;
+		else if (seconds == 0 && !sdx55_stop_requested() && !host->poisoned &&
+		    sdx55_data_routes_current(&routes) && sdx55_cell_endpoint_current(&nas)) {
+#ifdef KERNEL
+			printf("UMI SDX55: WDA/WDS setup errno=%d; retrying wait\n", error);
+#endif
+			sdx55_data_state(UMI_DATA_OFF);
+			uint64_t retry_at;
+			clock_interval_to_deadline(5, NSEC_PER_SEC, &retry_at);
+			while (!sdx55_stop_requested() && mach_absolute_time() < retry_at)
+				if ((error = umi_sdx55_poll_loc(host, 200))) break;
+			if (!error && !sdx55_stop_requested()) goto wait_registration;
+		}
+	}
+	uint64_t deadline = UINT64_MAX, refresh = 0, data_retry_at = 0;
+	bool prev_data_enabled = sdx55_data_enabled();
 	if (seconds) clock_interval_to_deadline(seconds, NSEC_PER_SEC, &deadline);
 	else if (!error) hakios_tl("UMI SDX55: cellular session stays active until kernel shutdown\n");
 	if (!error) {
 		sdx55_voice_begin();
 		lck_mtx_lock(&cell_status_lock);
-		sms_worker.subscription = cell_view.nas_subscription;
+		uint8_t sub = cell_view.nas_subscription;
+		sms_worker.subscription = sub;
 		lck_mtx_unlock(&cell_status_lock);
+#ifdef KERNEL
+		if (seconds == 0) printf("UMI SDX55: cellular session active sub=%u\n", sub);
+#endif
 	}
 	while (!error && !sdx55_stop_requested() && mach_absolute_time() < deadline) {
 		if (!sdx55_data_routes_current(&routes) || !sdx55_cell_endpoint_current(&nas)) {
@@ -2914,9 +3043,36 @@ sdx55_run_data_call(struct umi_mhi *host, unsigned seconds)
 			sdx55_refresh_radio(host, &nas);
 			clock_interval_to_deadline(10, NSEC_PER_SEC, &refresh);
 		}
-		if (sdx55_data_enabled())
-			error = sdx55_data_bearer(host, deadline, &routes, &nas);
-		else {
+		bool data_on = sdx55_data_enabled();
+		if (data_on && !prev_data_enabled) data_retry_at = 0;
+		prev_data_enabled = data_on;
+		if (data_on && mach_absolute_time() >= data_retry_at) {
+			int bearer_err = sdx55_data_bearer(host, deadline, &routes, &nas);
+			if (bearer_err) {
+				if (seconds != 0 || sdx55_stop_requested() || host->poisoned ||
+				    !sdx55_data_routes_current(&routes) || !sdx55_cell_endpoint_current(&nas)) {
+					error = bearer_err;
+				} else {
+#ifdef KERNEL
+					printf("UMI SDX55: data bearer errno=%d; keeping voice/SMS active\n", bearer_err);
+#endif
+					sdx55_data_state(UMI_DATA_OFF);
+					int uim_err = sdx55_read_cell_service(host, &sdx55_services[CELL_UIM]);
+					uint8_t sub = 0;
+					if (!uim_err && (!sdx55_query.cell.present_cards ||
+					    sdx55_cell_subscription(&sdx55_query.cell, &sub) != 0)) {
+#ifdef KERNEL
+						printf("UMI SDX55: SIM lost or changed (present=%u); re-entering wait\n",
+						    sdx55_query.cell.present_cards);
+#endif
+						sdx55_voice_finish(host);
+						sdx55_sms_finish(host);
+						goto wait_registration;
+					}
+					clock_interval_to_deadline(5, NSEC_PER_SEC, &data_retry_at);
+				}
+			}
+		} else {
 			if (sdx55_radio.state != UMI_DATA_OFF) sdx55_data_state(UMI_DATA_OFF);
 			sdx55_voice_tick(host);
 			sdx55_sms_tick(host);
@@ -3014,6 +3170,9 @@ umi_sdx55_cell_session(struct umi_mhi *host)
 		first_error = EAGAIN;
 	} while (mach_absolute_time() < deadline);
 	hakios_tl("UMI SDX55: cellular online errno=%d restore_mode=%d\n", first_error, restore_mode);
+#ifdef KERNEL
+	printf("UMI SDX55: cellular online errno=%d restore_mode=%d\n", first_error, restore_mode);
+#endif
 	if (!first_error && call == 1) umi_commcenter_start();
 	for (unsigned i = 0; !host->poisoned && i < sizeof(sdx55_services)/sizeof(sdx55_services[0]); i++) {
 		int query_error = sdx55_read_cell_service(host, &sdx55_services[i]);
@@ -3050,6 +3209,9 @@ umi_sdx55_run_mission_clients(struct umi_mhi *host, bool cellular, bool location
 		cell_error = sdx55_cell_discovered() ? umi_sdx55_cell_session(host) : ETIMEDOUT;
 		sdx55_status_session(false);
 		hakios_tl("UMI SDX55: cellular session errno=%d\n", cell_error);
+#ifdef KERNEL
+		printf("UMI SDX55: cellular session errno=%d\n", cell_error);
+#endif
 	}
 	if (location && !host->poisoned) {
 		loc_error = umi_sdx55_loc_port ? 0 : ETIMEDOUT;

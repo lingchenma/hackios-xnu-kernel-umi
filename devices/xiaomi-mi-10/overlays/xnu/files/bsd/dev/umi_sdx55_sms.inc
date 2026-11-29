@@ -57,6 +57,7 @@ sdx55_sms_announce(uint32_t type, uint32_t service, uint32_t instance, uint32_t 
 	} else return;
 	sms_endpoint.generation++;
 	sms_worker.opened = sms_worker.primary = sms_worker.reporting = sms_worker.routes_changed = sms_worker.ready = false;
+	sms_worker.subscription = 0;
 	sms_worker.head = sms_worker.count = 0;
 	bzero(sms_worker.queue, sizeof(sms_worker.queue));
 	if (sms_query.pending) {
@@ -191,6 +192,7 @@ sdx55_sms_finish(struct umi_mhi *host)
 		(void)umi_mhi_send_qrtr_packet(host, bye, sizeof(bye), 250, UINT16_MAX);
 	}
 	sms_worker.opened = sms_worker.primary = sms_worker.reporting = sms_worker.routes_changed = sms_worker.ready = false;
+	sms_worker.subscription = 0;
 	sms_worker.head = sms_worker.count = 0;
 	bzero(sms_worker.queue, sizeof(sms_worker.queue));
 	bzero(&sms_query.entry, sizeof(sms_query.entry));
@@ -256,6 +258,9 @@ sdx55_sms_send_tick(struct umi_mhi *host, uint64_t now)
 	clock_interval_to_deadline(45, NSEC_PER_SEC, &sms_send_deadline);
 	packet[5] = n;
 	hakios_tl("UMI SDX55: SMS send submit ims=%u\n", ims);
+#ifdef KERNEL
+	printf("UMI SDX55: SMS send submit ims=%u\n", ims);
+#endif
 	int error = umi_mhi_send_qrtr_packet(host, packet, 32 + ((n + 3) & ~3u), 250, UINT16_MAX);
 	bzero(packet, sizeof(packet));
 	if (error && sms_send_deadline) {
@@ -286,6 +291,9 @@ sdx55_sms_tick(struct umi_mhi *host)
 		sms_view.subscription = sms_worker.subscription;
 		lck_mtx_unlock(&cell_status_lock);
 		hakios_tl("UMI SDX55: SMS receive ready subscription=%u\n", sms_worker.subscription);
+#ifdef KERNEL
+		printf("UMI SDX55: SMS receive ready subscription=%u\n", sms_worker.subscription);
+#endif
 	}
 	if (receiver) sdx55_sms_send_tick(host, now);
 	if (sms_worker.count) {
