@@ -1,0 +1,102 @@
+--- a/iokit/Kernel/hakios.stubs.cpp
++++ b/iokit/Kernel/hakios.stubs.cpp
+@@ -3,6 +3,8 @@
+  * for the calls that are C++ (docs/drivers-config.md).
+  */
+ #include "MiniIOSurface.h"
++#include <IOKit/IOPlatformExpert.h>
++#include <libkern/c++/OSNumber.h>
+ 
+ #ifndef HAKIOS_ADRENO
+ /* the display's driver asks whether the GPU is done with a surface before it shows it: with no GPU nothing draws into one */
+@@ -12,3 +14,39 @@
+ 	return true;
+ }
+ #endif
++
++extern "C" bool hakios_register_disk0(uint64_t size_bytes);
++
++/* Expose a minimal disk0 IOService with Size so MobileGestalt NANDSize() matches the backing volume. */
++extern "C" bool
++hakios_register_disk0(uint64_t size_bytes)
++{
++	static bool registered = false;
++	if (registered || size_bytes == 0) {
++		return registered;
++	}
++	IOService * platform = IOService::getPlatform();
++	if (platform == NULL) {
++		return false;
++	}
++	IOService * disk = OSTypeAlloc(IOService);
++	OSNumber * num = OSNumber::withNumber(size_bytes, 64);
++	if (disk == NULL || num == NULL || !disk->init()) {
++		OSSafeReleaseNULL(num);
++		OSSafeReleaseNULL(disk);
++		return false;
++	}
++	disk->setName("disk0");
++	disk->setProperty("BSD Name", "disk0");
++	disk->setProperty("Size", num);
++	num->release();
++	if (!disk->attach(platform) || !disk->start(platform)) {
++		disk->detach(platform);
++		disk->release();
++		return false;
++	}
++	disk->registerService();
++	disk->release();
++	registered = true;
++	return true;
++}
+--- a/bsd/dev/hakios.ufs.c
++++ b/bsd/dev/hakios.ufs.c
+@@ -1600,11 +1600,40 @@
+ 
+ /* ---- bringing it up ---- */
+ 
++extern bool hakios_register_disk0(uint64_t size_bytes);
++
++static void
++hakios_ufs_register_disk0(void)
++{
++	static bool registered = false;
++	uint64_t disk_bytes = 0;
++
++	if (registered || !ufs_ready) {
++		return;
++	}
++	if (ufs_volume_part >= 0 && (uint32_t)ufs_volume_part < ufs_parts) {
++		disk_bytes = ufs_part_bytes((uint32_t)ufs_volume_part);
++	} else {
++		for (uint32_t i = 0; i < ufs_parts; i++) {
++			if (!(ufs_page->part[i].flags & BLOCK_PART_UNIT) &&
++			    strncmp((const char *)ufs_page->part[i].name, "darwin", 7) == 0) {
++				disk_bytes = ufs_part_bytes(i);
++				break;
++			}
++		}
++	}
++	if (disk_bytes > 0 && hakios_register_disk0(disk_bytes)) {
++		registered = true;
++		printf("ufs: registered IOKit disk0 (%llu bytes)\n", disk_bytes);
++	}
++}
++
+ void
+ hakios_ufs_init(void)
+ {
+ 	umi_crypt_lab_init();
+ 	if (ufs_ready) {
++		hakios_ufs_register_disk0();
+ 		return;
+ 	}
+ 	uint64_t pa = 0, buffer_pa;
+@@ -1672,6 +1701,7 @@
+ 		}
+ 		if (ufs_volume_part < 0) printf("UMI data: loader did not offer the exact writable volume\n");
+ 	}
++	hakios_ufs_register_disk0();
+ 
+ 	/*
+ 	 * ufs_write=1: /dev/rufs_darwin takes writes, past the iOS volume and the cryptexes. darwin

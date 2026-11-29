@@ -180,12 +180,17 @@ def make_helper(full, paired, tmp, check_tools, sdk, crash_reports=False, inspec
                     '-miphoneos-version-min=16.5', '-isysroot', sdk, '-Wall', '-Wextra', '-Werror',
                     HERE / 'screentime-store.c', '-o', dest / program], check=True)
     records[program] = (f'100755\t0\t0\t{program}', dest, stat.S_IFREG | 0o755, [])
+    sg_program = 'bin/systemgroup-repair'
+    subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-arch', 'arm64',
+                    '-miphoneos-version-min=16.5', '-isysroot', sdk, '-Wall', '-Wextra', '-Werror',
+                    HERE / 'systemgroup-repair.c', '-o', dest / sg_program], check=True)
+    records[sg_program] = (f'100755\t0\t0\t{sg_program}', dest, stat.S_IFREG | 0o755, [])
     rc = dest / 'etc/rc'
     commands = rc.read_text()
     launch = 'exec /sbin/launchd.ios\n'
     require(commands.count(launch) == 1, 'unexpected init startup commands')
     option = ' --inspect-database' if inspect_screen_time else ''
-    rc.write_text(commands.replace(launch, f'/redwood/{program}{option}\n' + launch))
+    rc.write_text(commands.replace(launch, f'/redwood/{program}{option}\n/redwood/{sg_program}\n' + launch))
     if crash_reports:
         job_path = 'LaunchDaemons/com.apple.ReportCrash.plist'
         system = REPO / 'sysimage/rootfs'
@@ -231,7 +236,8 @@ def make_helper(full, paired, tmp, check_tools, sdk, crash_reports=False, inspec
                     '-framework', 'CallKit', '-framework', 'FrontBoardServices',
                     '-framework', 'CoreFoundation', '-framework', 'Foundation', '-framework', 'UIKit', '-lobjc',
                     sources / 'umi_cell_settings.m', sources / 'umi_voice_phone.m',
-                    sources / 'umi_voice_system.m', sources / 'umi_gps_settings.c',
+                    sources / 'umi_voice_system.m', sources / 'umi_storage_settings.m',
+                    sources / 'umi_gps_settings.c',
                     '-o', dest / gps_ui], check=True)
     commcenter_boot = 'lib/umi-commcenter-boot.dylib'
     require(commcenter_boot in records, 'missing archived umi-commcenter-boot')
