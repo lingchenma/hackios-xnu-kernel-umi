@@ -44,6 +44,7 @@ extern void gic_v3_irq_cpu_shutdown(void);
 
 void loader_log_putc(char c);
 void loader_return(void);
+void loader_poweroff(void);
 extern void hakios_adreno_quiesce(void);
 extern void hakios_adreno_stop(void);
 extern void hakios_adreno_minute(void);
@@ -72,6 +73,7 @@ __attribute__((weak)) void hakios_external_modem_quiesce(void) {}
 char     loader_log[LOADER_LOG_SIZE];
 uint32_t loader_log_len;
 static bool     loader_return_entered;
+static bool     loader_poweroff_requested;
 
 /* One L1 table and one L2 table are enough to map a single 2 MB block. */
 static uint64_t loader_l1[512] __attribute__((aligned(4096)));
@@ -367,6 +369,13 @@ loader_log_append_msgbuf(void)
 }
 
 void
+loader_poweroff(void)
+{
+	os_atomic_store(&loader_poweroff_requested, true, release);
+	loader_return();
+}
+
+void
 loader_return(void)
 {
 #if defined(GENERIC_PSCI_SMP)
@@ -404,7 +413,7 @@ loader_return(void)
 			loader_log_putc(*c);
 		}
 	}
-	loader_jump(0, 0);
+	loader_jump(os_atomic_load(&loader_poweroff_requested, acquire) ? 3 : 0, 0);
 }
 
 /* Bring-up aid: stop here if the loader asked for checkpoint n. */

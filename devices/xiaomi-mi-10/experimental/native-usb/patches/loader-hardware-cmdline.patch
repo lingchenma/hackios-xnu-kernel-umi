@@ -57,3 +57,15 @@
  	}
  	print("cmdline: %d of %d characters\n", (uint64_t)n, (uint64_t)(BOOT_LINE_LENGTH - 1));
  
+@@ -3946,5 +3950,11 @@
+ 	/* --- the kernel came back ------------------------------------------- */
+ 	wdt_set_ms(WDT_BITE_MS);
+ 	hc_take_back("the kernel came back");   /* before anything here touches the storage */
++	if (loader_ctx[CTX_REASON] == 3) {
++		ST->rt->reset_system(2 /* EfiResetShutdown */, 0, 0, NULL);
++		psci_call(0x84000008u, 0, 0, 0);
++		for (;;) {
++		}
++	}
+ 	/* The panel still holds the kernel's last frame (iOS's, if the session ended in it): take it
+ 	 * back before the log is written over it. */

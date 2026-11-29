@@ -148,7 +148,11 @@ remain unchanged.
    The early native-12/14 tests used a bounded return timer. Later passcode
    tests explicitly disable that countdown at the user's request; they use
    normal diagnostics restart or Settings shutdown to return through the loader
-   and collect final logs. Quiesce and panic/watchdog recovery remain required.
+   and collect final logs. (As of 2026-11-29, Settings Shut Down passes exit
+   reason `3` through `loader_poweroff()` so the loader invokes
+   `EfiResetShutdown` / `PSCI_SYSTEM_OFF` after `hc_take_back()`, while Restart,
+   `oem stop`, and kernel panics still return to the loader for log capture.)
+   Quiesce and panic/watchdog recovery remain required.
 
 The optional stack/UI probes in the test helper are diagnostic artifacts,
 not prerequisites for the pairing fix. They are not included here. The

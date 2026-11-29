@@ -3865,6 +3865,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* --- the kernel came back ------------------------------------------- */
 	wdt_set_ms(WDT_BITE_MS);
 	hc_take_back("the kernel came back");   /* before anything here touches the storage */
+	if (loader_ctx[CTX_REASON] == 3) {
+		ST->rt->reset_system(2 /* EfiResetShutdown */, 0, 0, NULL);
+		psci_call(0x84000008u, 0, 0, 0);
+		for (;;) {
+		}
+	}
 	/* The panel still holds the kernel's last frame (iOS's, if the session ended in it): take it
 	 * back before the log is written over it. */
 	if (SCREEN.base != 0) {
