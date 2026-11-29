@@ -2,8 +2,40 @@
 
 The tested adapter, kernel/loader patches, ABI bindings, and host checks are
 saved as an [experimental source checkpoint](experimental/native-usb/README.md).
-It requires the prepared UFS/native-prelink test trees and does not enable
-native USB in the normal build.
+The UFS hardware profile uses the prepared native-prelink build inputs.
+
+<a id="daily-ufs"></a>
+
+## Daily UFS boot from macOS, 2026-11-29
+
+From the repository root, run `./devices/xiaomi-mi-10/run.sh ios` with the
+Mi 10 connected in Android with USB debugging authorized, or in stock fastboot.
+The launcher uses the device's configured `ANDROID_SERIAL`, verifies the local
+image against its build manifest and loads it into RAM. The read-only iOS
+system and the writable `/private/var` are on the phone's UFS. Stock Android
+still starts after an ordinary power cycle.
+
+To prepare the local daily boot image with the existing UFS build inputs:
+
+```sh
+profile=out/xiaomi-mi-10/hardware-usb
+mkdir -p "$profile/daily"
+python3 devices/xiaomi-mi-10/experimental/native-usb/tools/build-hardware-profile.py \
+  "$UMI_ARCHIVE" "$profile/daily/umi-ios.img" \
+  --battery-kernel "$profile/battery-kernel/battery-cap9.macho"
+```
+
+`UMI_ARCHIVE` is the directory containing the pinned UMI build inputs. The
+daily build uses the existing file-picker indices and omits the one-time
+migration. The earlier index-maintenance boot kept USB with the loader for
+logs. In the direct boot path the loader also omitted the mailbox address
+that the iOS USB worker requires in mode 4. Direct and deferred handoff now
+publish the same release signal after firmware stops the controller.
+
+On the Mi 10, macOS detected USB `05ac:12a8` on the original port. The saved
+pairing opened an SSL session and reported iOS 16.5, `iPhone10,3` and
+`D22AP`. Finder listed the iPhone, i4Tools displayed the iPhone X device
+information page, and `fastboot devices` returned zero entries.
 
 ## Handoff after first unlock, 2026-11-21
 

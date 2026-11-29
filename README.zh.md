@@ -62,6 +62,8 @@ Android）。硬件、锁屏密码、蓝牙、充电、动态调频、原生 USB
 | 蓝牙（QCA6390，H4，`umi_bt=1`） | 第九版（`31726b4`）用户确认设置可搜到设备，手机日志记录两次 `Discovered device`。 | 服务以 UID/GID 501 运行，共享容器内 `Library` 权限为 `000`（属主 −2）导致 `EACCES`，部分未配对设备被忽略；关蓝牙仍使服务 `SIGSEGV`（开启后重启）。配对、音频待验。[实机记录](devices/xiaomi-mi-10/README.md#第九版蓝牙搜索实机记录) |
 | 指南针精度 | 表盘会跟着手机转动；平放转一整圈完成硬铁校准 | 传感器 X/Y 轴到手机坐标系的映射还需修正；拿不到 SLPI 融合姿态时，航向按手机平放计算 |
 
+小米 10 从 Mac 日常启动 iOS 可运行 `./devices/xiaomi-mi-10/run.sh ios`。系统和用户数据从手机 UFS 读取，启动时 USB 自动交给 iOS。2026-11-29 实机验证，访达和爱思助手都识别到 iPhone，`fastboot devices` 输出为空。[镜像准备与 USB 实测记录](devices/xiaomi-mi-10/USB-PAIRING.md#daily-ufs)
+
 2026-11-17 的原生 USB 临时版已恢复桌面，并在用户点击「信任此电脑」后
 建立加密配对会话，读取 iOS 16.5 与镜像报告的 iPhone X 型号；爱思助手已
 进入设备信息页，详情显示 16.5（20F66）。重启后配对仍可复用，原生 USB
