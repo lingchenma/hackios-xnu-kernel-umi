@@ -123,7 +123,9 @@ The previous UMI kernel and userland history is retained by the integration merg
 
 ## 系统文件选择器 · 2026-11-29
 
-**日常 iOS 实机验收通过。** 在原有 HFS 数据卷上，先将两份旧索引备份到 Mac。迁移后，手机保留的两份原件与 Mac 备份的 SHA-256 逐一匹配。iOS 重新生成了 `SystemDataOnly` 和普通索引，两份文件的 inode 均已改变。用户解锁后再次点开 TrollStore 的「Install IPA File」，确认文件选择器正常可用。
+**日常 iOS 已能打开系统文件选择器，本地位置仍待修复。** 在原有 HFS 数据卷上，先将两份旧索引备份到 Mac。迁移后，手机保留的两份原件与 Mac 备份的 SHA-256 逐一匹配。iOS 重新生成了 `SystemDataOnly` 和普通索引，两份文件的 inode 均已改变。用户解锁后再次点开「Install IPA File」，「浏览」页面正常打开。
+
+2026-11-29 原生 USB 接管后的实机截图显示，「浏览」只列出标签，缺少「位置」和「在我的 iPhone 上」。Mac 已从普通 AFC 的 `/Downloads` 回读一个 7,901 字节的测试 IPA，并与原文件逐字节比对通过。AFC 的媒体目录和文件选择器是两个不同的访问入口。手机 UFS 系统镜像包含 `fileproviderd`、本地存储扩展和「文件」App 的主程序，实机日志也记录了 `fileproviderd` 进程活动。当前验收尚未覆盖在选择器中选中该 IPA。
 
 修复前，同一入口提示「找不到请求的 app 扩展」。此前 `cap7` 的点按日志记录了 `UIDocumentPickerViewController` 在呈现远程视图时弹出警告。修复前的诊断在手机上读取扩展文件，并以 `mobile` 身份按标识符查询了 5 轮，每轮均得到下表结果。
 
