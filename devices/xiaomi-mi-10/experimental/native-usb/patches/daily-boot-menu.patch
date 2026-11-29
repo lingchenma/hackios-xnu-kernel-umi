@@ -1,0 +1,245 @@
+--- a/loader.c
++++ b/loader.c
+@@ -4477,6 +4477,11 @@
+ 
+ #ifdef LOADER_UMI
+ static int umi_ram_menu_mode;
++#ifdef UMI_SINGLE_SLOT
++static const char *umi_boot_stock_android(void);
++#endif
++static int umi_default_ios(void);
++static int umi_save_menu_preference(int ios);
+ #include "rammenu.c"
+ #endif
+ 
+@@ -5009,6 +5014,10 @@
+ 
+ #include "flashboot.c"
+ #include "ufs-disk-menu.c"
++#include "menu-preference.h"
++#ifdef UMI_SINGLE_SLOT
++#include "menu-android.h"
++#endif
+ 
+ /*
+  * UEFI-native boot: a payload from the volume the loader was started from.
+@@ -5230,7 +5239,9 @@
+ 			reboot();
+ 		}
+ 		if (umi_disk_mode) {
+-			print("UMI temporary Darwin boot ready for oem darwin-menu\n");
++			umi_disk_data = 1;
++			umi_native_usb = 1;
++			umi_menu_open();
+ 		} else if (ufs_survey_driver != NULL) {
+ 			print("UMI UFS read-only survey ready for oem survey\n");
+ 		}
+--- a/rammenu.c
++++ b/rammenu.c
+@@ -1,18 +1,20 @@
+ /* RAM-only UMI menu. Included after the USB and kernel handoff helpers. */
+ 
+-#define UMI_MENU_TIMEOUT_SECONDS 150
+ #define UMI_MENU_RUN_SECONDS    1320
+ #define UMI_MENU_RESET_SECONDS  25
+ #define UMI_PMIC_CORE          0x0c440000u
+ #define UMI_PMIC_CONFIG        0x0c40a000u
+ #define UMI_PMIC_OBSERVER      0x0e600000u
+ #define UMI_PMIC_PON           0x0008u
++#define UMI_PMIC_GPIO6         0x00c5u
++#define UMI_BUTTON_VOLUME_UP   4u
++#define UMI_NO_KEY_APID        512u
+ #define UMI_PON_POWER          1u
+ #define UMI_PON_VOLUME_DOWN    2u
+ 
+ static struct {
+ 	uint64_t deadline;
+-	unsigned apid;
++	unsigned apid, volume_up_apid;
+ 	unsigned previous, stable, samples, armed;
+ 	int ios;
+ } umi_menu;
+@@ -27,18 +29,18 @@
+ 
+ /* The same PM8150 PON peripheral and read-only observer command as umi_keys.c. */
+ static unsigned
+-umi_menu_pon_apid(void)
++umi_menu_key_apid(unsigned peripheral)
+ {
+ 	uint32_t version = umi_menu_read32(UMI_PMIC_CORE);
+ 	uint32_t count = umi_menu_read32(UMI_PMIC_CORE + 4) & 0x7ffu;
+-	unsigned found = 512;
++	unsigned found = UMI_NO_KEY_APID;
+ 
+ 	if (version < 0x50000000u || version >= 0x70000000u || count == 0 || count > 512) {
+ 		return found;
+ 	}
+ 	for (unsigned channel = 0; channel < count; channel++) {
+ 		uint32_t map = umi_menu_read32(UMI_PMIC_CORE + 0x900u + 4u * channel);
+-		if (((map >> 8) & 0xfffu) == UMI_PMIC_PON) {
++		if (((map >> 8) & 0xfffu) == peripheral) {
+ 			found = channel;
+ 			if ((umi_menu_read32(UMI_PMIC_CONFIG + 0x700u + 4u * channel) & 7u) == 0) {
+ 				break;
+@@ -49,14 +51,14 @@
+ }
+ 
+ static int
+-umi_menu_buttons(unsigned *buttons)
+-{
+-	if (umi_menu.apid == 512) {
++umi_menu_observe(unsigned apid, unsigned offset, unsigned *value)
++{
++	if (apid == UMI_NO_KEY_APID) {
+ 		return 0;
+ 	}
+-	uintptr_t base = UMI_PMIC_OBSERVER + 0x80u * umi_menu.apid;
+-	/* Extended read of PON's real-time status at offset 0x10. */
+-	*(volatile uint32_t *)base = (1u << 27) | (0x10u << 4);
++	uintptr_t base = UMI_PMIC_OBSERVER + 0x80u * apid;
++	/* The observer can read the PON and GPIO peripherals without reconfiguring them. */
++	*(volatile uint32_t *)base = (1u << 27) | (offset << 4);
+ 	__asm__ volatile("dsb osh" ::: "memory");
+ 	uint64_t start = READ_SYSREG(CNTVCT_EL0);
+ 	uint64_t budget = READ_SYSREG(CNTFRQ_EL0) / 500;
+@@ -66,33 +68,62 @@
+ 			if (status & 0xeu) {
+ 				return 0;
+ 			}
+-			*buttons = umi_menu_read32(base + 0x18) & (UMI_PON_POWER | UMI_PON_VOLUME_DOWN);
++			*value = umi_menu_read32(base + 0x18) & 0xffu;
+ 			return 1;
+ 		}
+ 	} while (READ_SYSREG(CNTVCT_EL0) - start < budget);
+ 	return 0;
+ }
+ 
++/* Stock UMI wires Volume Up to PM8150 GPIO6, active low. */
++static unsigned
++umi_volume_up_apid(void)
++{
++	unsigned apid = umi_menu_key_apid(UMI_PMIC_GPIO6);
++	unsigned mode, enable, subtype;
++	if (!umi_menu_observe(apid, 0x40, &mode) || !umi_menu_observe(apid, 0x46, &enable) ||
++	    !umi_menu_observe(apid, 0x05, &subtype) || subtype < 0x10 || subtype > 0x13 ||
++	    !(enable & 0x80) || (mode & 1)) return UMI_NO_KEY_APID;
++	return apid;
++}
++
++static int
++umi_menu_buttons(unsigned *buttons)
++{
++	unsigned pon, gpio;
++	if (!umi_menu_observe(umi_menu.apid, 0x10, &pon)) return 0;
++	*buttons = pon & (UMI_PON_POWER | UMI_PON_VOLUME_DOWN);
++	if (umi_menu.volume_up_apid != UMI_NO_KEY_APID) {
++		if (!umi_menu_observe(umi_menu.volume_up_apid, 0x10, &gpio)) {
++			*buttons |= umi_menu.stable & UMI_BUTTON_VOLUME_UP;
++		} else if (!(gpio & 1)) {
++			*buttons |= UMI_BUTTON_VOLUME_UP;
++		}
++	}
++	return 1;
++}
++
++#include "menu-screen.h"
++
+ static void
+ umi_menu_draw(void)
+ {
+-	print("\n  UMI temporary boot menu\n");
+-	print("  Volume Down: change   Power: confirm\n");
+-	print("   %s Android\n   %s iOS (%s)\n", umi_menu.ios ? " " : ">", umi_menu.ios ? ">" : " ",
+-	    umi_disk_failure ? "UFS failure test" : umi_disk_ram ? "UFS to RAM" : umi_disk_mode ? "UFS" : "RAM");
+-	print("  No confirmation: return to Android.\n\n");
++	umi_draw_os_picker(umi_menu.ios);
++	umi_menu.deadline = READ_SYSREG(CNTVCT_EL0) + UMI_MENU_TIMEOUT_SECONDS * READ_SYSREG(CNTFRQ_EL0);
+ }
+ 
+ static void
+ umi_menu_open(void)
+ {
+ 	memset(&umi_menu, 0, sizeof(umi_menu));
+-	umi_menu.apid = umi_menu_pon_apid();
+-	umi_menu.deadline = READ_SYSREG(CNTVCT_EL0) + UMI_MENU_TIMEOUT_SECONDS * READ_SYSREG(CNTFRQ_EL0);
+-	screen_quiet = 0;
++	umi_menu.apid = umi_menu_key_apid(UMI_PMIC_PON);
++	umi_menu.volume_up_apid = umi_volume_up_apid();
++	umi_menu.ios = umi_default_ios();
++	screen_quiet = 1;
+ 	umi_menu_draw();
+-	set_result("menu-ready", umi_menu.apid, 0);
+-	print("UMI RAM menu: PON observer APID %d\n", (uint64_t)umi_menu.apid);
++	set_result("menu-ready", umi_menu.apid, umi_menu.ios);
++	print("UMI menu: PON APID %d, Volume Up GPIO6 APID %d\n", (uint64_t)umi_menu.apid,
++	    (uint64_t)umi_menu.volume_up_apid);
+ 	flush_log();
+ }
+ 
+@@ -100,6 +131,7 @@
+ umi_menu_select(int ios, int manual)
+ {
+ 	umi_menu.deadline = 0;
++	if (!umi_save_menu_preference(ios)) print("UMI menu: could not persist boot choice\n");
+ 	screen_quiet = 1;
+ 	print("UMI RAM menu: %s selected (%s)\n", ios ? "iOS" : "Android", manual == 2 ? "host test command" : manual ? "power key" : "timeout");
+ 	if (ios) {
+@@ -121,6 +153,19 @@
+ 		umi_native_usb = 0;
+ 	} else {
+ 		set_result(manual ? "menu-android-selected" : "menu-android-timeout", 0, 0);
++		flush_log();
++#ifdef UMI_SINGLE_SLOT
++		const char *refusal = umi_boot_stock_android();
++		set_result("menu-android-refused", 0, 0);
++		umi_menu_draw();
++		umi_menu.deadline = ~(uint64_t)0;
++		screen_quiet = 0;
++		print("Android handoff failed (%s). Volume +/-: change system. Power: retry.\n", refusal);
++		flush_log();
++		return;
++#else
++		reboot();
++#endif
+ 	}
+ 	print("UMI RAM menu: returning to stock Android\n");
+ 	if (completed_log_len == 0) flush_log();
+@@ -133,7 +178,7 @@
+ {
+ 	unsigned buttons;
+ 	if (READ_SYSREG(CNTVCT_EL0) >= umi_menu.deadline) {
+-		umi_menu_select(0, 0);
++		umi_menu_select(umi_menu.ios, 0);
+ 		return;
+ 	}
+ 	if (!umi_menu_buttons(&buttons)) {
+@@ -149,13 +194,16 @@
+ 	if (!umi_menu.armed) {
+ 		umi_menu.armed = buttons == 0;
+ 	} else if (buttons != umi_menu.stable) {
++		unsigned pressed = buttons & ~umi_menu.stable;
+ 		unsigned released = umi_menu.stable & ~buttons;
+ 		umi_menu.stable = buttons;
+ 		if (released & UMI_PON_POWER) {
+ 			umi_menu_select(umi_menu.ios, 1);
+-		} else if (released & UMI_PON_VOLUME_DOWN) {
++		} else if ((pressed == UMI_BUTTON_VOLUME_UP || pressed == UMI_PON_VOLUME_DOWN) &&
++		    buttons == pressed) {
++			/* With two systems, previous and next both wrap to the other row. */
+ 			umi_menu.ios = !umi_menu.ios;
+-			set_result(umi_menu.ios ? "menu-highlight-ios" : "menu-highlight-android", 0, 0);
++			set_result(umi_menu.ios ? "menu-highlight-ios" : "menu-highlight-android", pressed, 0);
+ 			umi_menu_draw();
+ 			flush_log();
+ 		}
+--- a/ufs-disk-menu.c
++++ b/ufs-disk-menu.c
+@@ -138,7 +138,7 @@
+ disk_prepare(void)
+ {
+ 	int slot = umi_disk_ram ? 1 : 0;
+-	run_ufs_gpt_survey();
++	if (!disk_lun) run_ufs_gpt_survey();
+ 	if (!disk_find()) {
+ 		print("Darwin UFS: refusing boot because the verified partition was not found\n");
+ 		return 0;

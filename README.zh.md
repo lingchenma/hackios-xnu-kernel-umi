@@ -64,6 +64,8 @@ Android）。硬件、锁屏密码、蓝牙、充电、动态调频、原生 USB
 
 小米 10 从 Mac 日常启动 iOS 可运行 `./devices/xiaomi-mi-10/run.sh ios`。系统和用户数据从手机 UFS 读取，启动时 USB 自动交给 iOS。2026-11-29 实机验证，访达和爱思助手都识别到 iPhone，`fastboot devices` 输出为空。[镜像准备与 USB 实测记录](devices/xiaomi-mi-10/USB-PAIRING.md#daily-ufs)
 
+小米 10 的双启动菜单可用 `./devices/xiaomi-mi-10/run.sh menu` 从 Mac 临时载入。菜单中用音量＋／－循环选择 Android 和 iOS，电源键立即确认。菜单从手机读取上次选择的系统，首次默认 Android。停留 5 秒自动启动，切换选项后重新计时。组合菜单已写入实机的单槽 `boot`，完整读回校验通过。原厂 Recovery 的整分区校验也已通过。[启动菜单与实机进度](devices/xiaomi-mi-10/uefi/README.md#umi-daily-menu)
+
 2026-11-17 的原生 USB 临时版已恢复桌面，并在用户点击「信任此电脑」后
 建立加密配对会话，读取 iOS 16.5 与镜像报告的 iPhone X 型号；爱思助手已
 进入设备信息页，详情显示 16.5（20F66）。重启后配对仍可复用，原生 USB

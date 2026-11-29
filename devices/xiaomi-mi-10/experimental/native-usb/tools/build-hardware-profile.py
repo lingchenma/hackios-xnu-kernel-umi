@@ -296,7 +296,11 @@ def merged_args(hardware, paired):
     return (' '.join(f'{k}={v}' for k, v in result.items()) + '\0').encode()
 
 
-def build(archive, tmp, output, battery_kernel=None, crash_reports=False, inspect_screen_time=False, refresh_document_picker=False):
+def build(archive, tmp, output, battery_kernel=None, crash_reports=False, inspect_screen_time=False, refresh_document_picker=False, boot_menu=False, stock_boot=None):
+    require(not stock_boot or boot_menu, '--stock-boot requires --boot-menu')
+    stock = None
+    if stock_boot:
+        stock = runpy.run_path(str(HERE / 'menu_android.py'))['StockBoot'](stock_boot)
     native = archive / 'umi-native-xdci.ezTjFC'
     full = archive / 'umi-darwin-data.679sy6/baseline-helper'
     paired = native / 'helper-secitem-preflight-105'
@@ -328,11 +332,24 @@ def build(archive, tmp, output, battery_kernel=None, crash_reports=False, inspec
             'different ufs-disk-menu revision')
     shutil.copyfile(disk_menu, tmp / 'ufs-disk-menu.c')
     subprocess.run(['patch', '-p1', '-i', HERE.parent / 'patches/ufs-disk-menu-root-blocks.patch'], cwd=tmp, check=True)
+    if boot_menu:
+        menu = native / 'rammenu.c'
+        require(sha(menu.read_bytes()) == '352e198d78a3ba8a3294318942404e51450f4064862553ac18f289195d5a2c01',
+                'unexpected hardware-key menu revision')
+        shutil.copyfile(menu, tmp / 'rammenu.c')
+        for name in ('menu-screen.h', 'menu-preference.h'):
+            shutil.copyfile(HERE / name, tmp / name)
+        subprocess.run(['patch', '-p1', '-i', HERE.parent / 'patches/daily-boot-menu.patch'], cwd=tmp, check=True)
+        subprocess.run(['swift', HERE / 'render-boot-menu.swift', tmp / 'umi-menu-art.h'], check=True)
+        if stock:
+            shutil.copyfile(HERE / 'menu-android.h', tmp / 'menu-android.h')
+            stock.write_loader_header(tmp / 'stock-facts.h')
     obj = tmp / 'loader.obj'
     efi = tmp / 'loader.efi'
     subprocess.run(['clang', '--target=aarch64-unknown-windows', '-ffreestanding', '-fno-builtin',
                     '-fno-stack-protector', '-fshort-wchar', '-mgeneral-regs-only', '-O1', '-Wall',
-                    '-Wextra', '-Wno-unused-parameter', '-DLOADER_UMI', '-I', native,
+                    '-Wextra', '-Wno-unused-parameter', '-DLOADER_UMI',
+                    *(['-DUMI_SINGLE_SLOT'] if stock else []), '-I', native,
                     '-I', REPO / 'out/xiaomi-mi-10', '-I', DEVICE / 'loader', '-c', tmp / 'loader.c',
                     '-o', obj], check=True)
     zig = archive / 'zig-toolchain/zig-macos-x86_64-0.13.0/zig'
@@ -362,6 +379,8 @@ def build(archive, tmp, output, battery_kernel=None, crash_reports=False, inspec
     _, actual_prefix, actual_outer, actual_dt, actual_rd = boot_sections(image)
     require((actual_prefix, actual_dt, actual_rd) == (prefix, dt, rd) and actual_outer == outer
             and entries(actual_outer[b'umi-data-kernel']) == inner, 'boot image round trip failed')
+    if stock:
+        image = stock.pack(prefix + packed, tmp, zig)
     with output.open('xb') as dest:
         dest.write(image)
     audit = {'image_sha256': sha(image), 'helper_sha256': sha(helper), 'payload_bytes': len(packed),
@@ -375,6 +394,10 @@ def build(archive, tmp, output, battery_kernel=None, crash_reports=False, inspec
         audit['screen_time_db_metadata'] = True
     if refresh_document_picker:
         audit['document_picker_cache_refresh'] = True
+    if boot_menu:
+        audit['boot_menu'] = True
+        if stock:
+            audit['single_slot_android'] = True
     output.with_suffix('.json').write_text(json.dumps(audit, indent=2) + '\n')
     print(f'Verified {output}, XNUP payload {len(packed):,} bytes')
 
@@ -389,6 +412,8 @@ if __name__ == '__main__':
                         help='include the stock on-demand ReportCrash job in a Bluetooth diagnostic boot')
     parser.add_argument('--inspect-screen-time-store', action='store_true',
                         help='check Screen Time file metadata and SQLite header before launchd starts')
+    parser.add_argument('--boot-menu', action='store_true', help='show the Android/iOS hardware-key picker on startup')
+    parser.add_argument('--stock-boot', type=Path, help='include the backed-up UMI stock Android boot v2 image in the menu')
     parser.add_argument('--refresh-document-picker', action='store_true',
                         help='back up the two derived LaunchServices caches once before booting the updated 20F66 image')
     args = parser.parse_args()
@@ -398,4 +423,4 @@ if __name__ == '__main__':
     os.umask(0o077)
     with tempfile.TemporaryDirectory(dir=out.parent) as scratch:
         build(args.archive.resolve(), Path(scratch), out, args.battery_kernel, args.bluetooth_crash_reports,
-              args.inspect_screen_time_store, args.refresh_document_picker)
+              args.inspect_screen_time_store, args.refresh_document_picker, args.boot_menu, args.stock_boot)

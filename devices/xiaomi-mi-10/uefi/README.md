@@ -93,6 +93,71 @@ Test with `fastboot boot`, never `fastboot flash`.
 The UEFI sources live in `files/`; firmware modules remain in ignored
 `Mu-Silicium/Binaries/umi`. Update `files/` after source changes in Mu-Silicium.
 
+<a id="umi-daily-menu"></a>
+
+## Graphical Android and iOS menu on UMI
+
+On macOS, `./devices/xiaomi-mi-10/run.sh menu` loads the graphical menu into RAM.
+Volume Up selects the previous row and wraps from Android to iOS. Volume Down
+selects the next row and wraps from iOS to Android. Power confirms. The five
+seconds start when the menu has finished drawing and restart on a selection
+change. The highlighted OS starts on timeout.
+
+The menu reads and saves the existing `FB_LAST_ANDROID` flag in the checksummed
+`darwin` boot record. A blank record defaults to Android. Other flags, boot
+counters and trailing bytes are preserved. An invalid nonempty record is
+left intact. Volume Down and Power use the PM8150 PON input. Volume Up uses
+the separate active-low PM8150 GPIO6 input wired on this phone.
+
+Build the single-slot menu for the measured UMI MIUI V14.0.4.0.TJBCNXM boot
+image. Supply a complete backup from the phone. The builder checks its SHA-256.
+
+```sh
+profile=out/xiaomi-mi-10/hardware-usb
+mkdir -p "$profile/daily"
+python3 devices/xiaomi-mi-10/experimental/native-usb/tools/build-hardware-profile.py \
+  "$UMI_ARCHIVE" "$profile/daily/umi-menu.img" --boot-menu \
+  --stock-boot "$profile/daily/stock-boot-backup/boot.img" \
+  --battery-kernel "$profile/battery-kernel/battery-cap9.macho"
+```
+
+The stock Android v2 boot header supplies the original ramdisk and DTBs.
+The prefix keeps ABL's final device tree in the reserved kernel region before
+entering UEFI. The Android selection verifies the original Linux Image and
+initramfs, exits boot services and passes that tree to Linux. The iOS
+selection starts the UFS installation and hands USB to iOS. Omitting
+`--stock-boot` builds the earlier Mac-loaded menu whose Android branch resets
+the phone. That reset-based image requires the stock Android boot partition.
+
+On 2026-11-29 the five-second combination ran from RAM. With Android stored,
+it reached MIUI `sys.boot_completed=1` with `umi_menu_entry=android` in both
+the kernel command line and the live device tree. A temporary test image
+then called the menu's save function for iOS. Android read back the new
+preference and verified that unrelated record bytes were preserved. The
+same combination reported iOS as its initial selection and booted iOS 16.5
+on timeout. The Mac reopened the original encrypted USB pairing, and the
+phone was absent from fastboot. A physical-key run began on Android. The loader
+found GPIO6 at observer APID 25 and logged `menu-highlight-ios 4 0` when
+Volume Up was pressed. The user saw the check move to iOS. After five
+seconds, the Mac reconnected to the paired iOS device.
+
+The phone has one 128 MiB `boot` and one 128 MiB `recovery`. Both originals
+were backed up and compared against on-device SHA-256 hashes before testing.
+The final combination was written to `boot` using the unlocked stock
+bootloader. The original Android image was then loaded into RAM to read
+back all 112,353,280 installed bytes. The SHA-256 matched the local image
+(`31509889f7033461799315a8aa8f0a5e081bccab71a6bbc46cd1e67e355cb7bf`).
+The full 128 MiB `recovery` hash also matched its pre-install backup.
+After shutdown the Mac subsequently saw the paired iOS 16.5 device again,
+with no fastboot target.
+
+For stock startup, the original image for this phone is in
+`out/xiaomi-mi-10/hardware-usb/daily/stock-boot-backup/boot.img`.
+Its SHA-256 is `350b437e5b51ef2c6742b6dca6144dbeda222fd4be3e1cdc9448c059662540cd`.
+From this UMI's stock bootloader, restoring that verified image to `boot`
+returns the power-button boot path to MIUI. The menu and boot backups are
+local build artifacts.
+
 ## Temporary single-slot menu
 
 Include an `umi-ram-menu` entry in the loader's initial USB payload when

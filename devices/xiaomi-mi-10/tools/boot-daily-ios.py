@@ -59,11 +59,14 @@ def matching_fastboot(serial, product):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args()
+    parser.add_argument('mode', choices=('ios', 'menu'), help='boot iOS directly or choose on the phone')
+    args = parser.parse_args()
     serial = os.environ['ANDROID_SERIAL']
-    image = Path(__file__).resolve().parents[3] / 'out/xiaomi-mi-10/hardware-usb/daily/umi-ios.img'
+    directory = Path(__file__).resolve().parents[3] / 'out/xiaomi-mi-10/hardware-usb/daily'
+    image = directory / f'umi-{args.mode}.img'
     manifest = json.loads(image.with_suffix('.json').read_text())
-    if hashlib.sha256(image.read_bytes()).hexdigest() != manifest['image_sha256']:
+    if (bool(manifest.get('boot_menu')) != (args.mode == 'menu') or
+            hashlib.sha256(image.read_bytes()).hexdigest() != manifest['image_sha256']):
         raise SystemExit('Daily boot image differs from its build manifest.')
     ports = [d['locationID'] for d in usb_devices() if
              d.get('USB Serial Number', '').lower() == serial.lower()]
@@ -88,6 +91,9 @@ def main():
         raise SystemExit('The device is in fastbootd. Start from stock bootloader fastboot.')
     print('Loading the daily boot image into RAM…', flush=True)
     output(*stock, 'boot', str(image), timeout=70)
+    if args.mode == 'menu':
+        print('Choose on the phone. Volume Up or Down switches systems. Power confirms.')
+        return
     loader = wait_product('xnuloader')
     print('Starting iOS from UFS and handing over USB…', flush=True)
     output(*loader, 'oem', 'darwin-usb')

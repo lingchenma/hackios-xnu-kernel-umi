@@ -7,8 +7,7 @@ export XL_KERNEL="$OUT/xnu/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.
 export XL_LOADER="$OUT/loader.efi"
 # This port must never pick another Android device when several are connected.
 export ANDROID_SERIAL="${ANDROID_SERIAL:-ef040a59}"
-if [[ ${1:-} == ios ]]; then
-  shift
+if [[ ${1:-} == ios || ${1:-} == menu ]]; then
   exec python3 "$DEVICE_DIR/tools/boot-daily-ios.py" "$@"
 fi
 export UEFI_TARGET=umi FD_BASE=0x9FC00000 FD_SIZE=0x300000 PAYLOAD_BASE=0xF0000000
