@@ -1,6 +1,38 @@
 --- a/loader.c
 +++ b/loader.c
-@@ -4477,6 +4477,11 @@
+@@ -1010,6 +1010,9 @@
+ #ifdef LOADER_UMI
+ static uint64_t umi_menu_run_deadline;
+ static int umi_disk_mode, umi_disk_failure, umi_disk_ram, umi_disk_persist, umi_disk_data;
++#ifdef UMI_SINGLE_SLOT
++static int umi_menu_visible(void);
++#endif
+ static const uint8_t *umi_data_candidate;
+ static uint64_t umi_data_candidate_size;
+ static int disk_prepare(void);
+@@ -4314,6 +4317,12 @@
+ 	/* static: a long transfer is many short waits, and the watchdog must be fed across them */
+ 	static uint64_t last_pet;
+ 	uint64_t freq = READ_SYSREG(CNTFRQ_EL0), began = READ_SYSREG(CNTVCT_EL0);
++	uint64_t timeout = run_active ? 3 * freq : 0;
++#ifdef UMI_SINGLE_SLOT
++	/* A host can close a query before receiving its reply. Return to the
++	 * physical keys and countdown even if no completion event arrives. */
++	if (endpoint != 0xff && umi_menu_visible()) timeout = freq / 4;
++#endif
+ 
+ 	for (;;) {
+ 		uint32_t msg = UsbDeviceEventNoEvent;
+@@ -4348,7 +4357,7 @@
+ 		if (run_active && block_enabled) {
+ 			block_poll();
+ 		}
+-		if (run_active && READ_SYSREG(CNTVCT_EL0) - began >= 3 * freq) {
++		if (timeout && READ_SYSREG(CNTVCT_EL0) - began >= timeout) {
+ 			usb_report_error("transfer timed out", endpoint, 0);
+ 			if (endpoint != 0xff) {
+ 				usb_abort_transfer(endpoint);
+@@ -4477,7 +4486,19 @@
  
  #ifdef LOADER_UMI
  static int umi_ram_menu_mode;
@@ -10,9 +42,31 @@
 +static int umi_default_ios(void);
 +static int umi_save_menu_preference(int ios);
  #include "rammenu.c"
++#ifdef UMI_SINGLE_SLOT
++static int
++umi_menu_visible(void)
++{
++	return umi_menu.deadline != 0;
++}
++#endif
  #endif
  
-@@ -5009,6 +5014,10 @@
+ static void
+@@ -4884,12 +4905,12 @@
+ 		}
+ #ifdef LOADER_UMI
+ 		if (umi_menu.deadline || (umi_ram_menu_mode && reboot_after_kernel_deadline)) {
+-			usb_poll_command();
+ 			if (umi_menu.deadline) {
+ 				umi_menu_poll();
+ 			} else if (READ_SYSREG(CNTVCT_EL0) >= reboot_after_kernel_deadline) {
+ 				reboot();
+ 			}
++			usb_poll_command();
+ 			BS->stall(20000);
+ 			continue;
+ 		}
+@@ -5009,6 +5030,10 @@
  
  #include "flashboot.c"
  #include "ufs-disk-menu.c"
@@ -23,7 +77,7 @@
  
  /*
   * UEFI-native boot: a payload from the volume the loader was started from.
-@@ -5230,7 +5239,9 @@
+@@ -5230,7 +5255,9 @@
  			reboot();
  		}
  		if (umi_disk_mode) {

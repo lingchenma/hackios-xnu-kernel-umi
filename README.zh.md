@@ -66,6 +66,8 @@ Android）。硬件、锁屏密码、蓝牙、充电、动态调频、原生 USB
 
 小米 10 的双启动菜单可用 `./devices/xiaomi-mi-10/run.sh menu` 从 Mac 临时载入。菜单中用音量＋／－循环选择 Android 和 iOS，电源键立即确认。菜单从手机读取上次选择的系统，首次默认 Android。停留 5 秒自动启动，切换选项后重新计时。组合菜单已写入实机的单槽 `boot`，完整读回校验通过。原厂 Recovery 的整分区校验也已通过。[启动菜单与实机进度](devices/xiaomi-mi-10/uefi/README.md#umi-daily-menu)
 
+安卓分支已补上高通固件的退出交接，修复原九宫格图案验证卡住的问题。菜单也给 USB 查询加了超时，优先处理实体按键。写回后实机确认错误图案会提示，原图案能解锁进入 MIUI 桌面。启动镜像和原厂 Recovery 均已读回校验。[安卓图案锁修复记录](devices/xiaomi-mi-10/uefi/README.md#miui-pattern-unlock-after-selecting-android)
+
 2026-11-17 的原生 USB 临时版已恢复桌面，并在用户点击「信任此电脑」后
 建立加密配对会话，读取 iOS 16.5 与镜像报告的 iPhone X 型号；爱思助手已
 进入设备信息页，详情显示 16.5（20F66）。重启后配对仍可复用，原生 USB

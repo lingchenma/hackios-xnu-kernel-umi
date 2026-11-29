@@ -3,6 +3,15 @@
  * All addresses and hashes below belong to the supported stock boot image. */
 #include "stock-facts.h"
 
+/* Public QcomPkg EFIScm.h protocol prefix through ScmExitBootServicesHandler. */
+struct umi_scm_boot_protocol {
+    uint64_t revision;
+    void *sys_call, *fast_call_2, *get_version, *register_callback, *send_command;
+    efi_status (EFIAPI *exit_boot_services)(struct umi_scm_boot_protocol *self);
+};
+_Static_assert(__builtin_offsetof(struct umi_scm_boot_protocol, exit_boot_services) == 48,
+    "unexpected Qualcomm SCM protocol layout");
+
 static const char *
 umi_boot_stock_android(void)
 {
@@ -34,7 +43,13 @@ umi_boot_stock_android(void)
     if (!marker || READ_SYSREG(CurrentEL) != 4) return "missing menu marker or wrong exception level";
     flush_dcache(kernel, kernel + STOCK_KERNEL_MEMORY);
     flush_dcache(STOCK_INITRD_AT, STOCK_INITRD_AT + STOCK_INITRD_BYTES);
+    static const efi_guid scm_guid = {0x77ed108d, 0x8524, 0x4b8b,
+        {0x9d, 0x2e, 0x34, 0x98, 0x7a, 0xec, 0xb9, 0xc1}};
+    struct umi_scm_boot_protocol *scm = NULL;
+    if (EFI_ERROR(BS->locate_protocol(&scm_guid, NULL, (void **)&scm)) ||
+        !scm || !scm->exit_boot_services) return "Qualcomm boot services unavailable";
     if (USB && !umi_usb_park()) return "USB controller still active";
+    if (EFI_ERROR(scm->exit_boot_services(scm))) return "Qualcomm boot services handoff";
 
     static uint8_t map[65536] __attribute__((aligned(8)));
     uint64_t key, descriptor_size;

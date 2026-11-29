@@ -143,13 +143,56 @@ seconds, the Mac reconnected to the paired iOS device.
 
 The phone has one 128 MiB `boot` and one 128 MiB `recovery`. Both originals
 were backed up and compared against on-device SHA-256 hashes before testing.
-The final combination was written to `boot` using the unlocked stock
+The first resident combination was written to `boot` using the unlocked stock
 bootloader. The original Android image was then loaded into RAM to read
 back all 112,353,280 installed bytes. The SHA-256 matched the local image
 (`31509889f7033461799315a8aa8f0a5e081bccab71a6bbc46cd1e67e355cb7bf`).
 The full 128 MiB `recovery` hash also matched its pre-install backup.
 After shutdown the Mac subsequently saw the paired iOS 16.5 device again,
 with no fastboot target.
+
+### MIUI pattern unlock after selecting Android
+
+The first installed menu could reach `sys.boot_completed=1` and still stall
+on the pattern screen. Both correct and incorrect patterns appeared to wait.
+In that boot `qseecomd` logged `Init rpmb_start ret = -1`; the kernel kept
+reporting `Service 8192 does not exist` and user 0 remained `RUNNING_LOCKED`.
+A RAM boot of the original MIUI boot image registered the RPMB listener,
+unlocked the same user data and reached the MIUI launcher.
+
+The single-slot Android branch now calls the Qualcomm SCM protocol's
+`ScmExitBootServicesHandler` after parking USB and before acquiring the final
+UEFI memory map. The native Android services take over from there. The
+updated RAM image registered listener 8192, unlocked user 0 and reached the
+launcher with the owner's existing pattern. The fix is confined to the
+Android handoff. [Upstream SCM boot-services handoff](https://github.com/Project-Silicium/Mu-Silicium/commit/44f6c98f76d7e9c0b8458461ce9d5b8b0985f1fc)
+
+During one resident reboot the phone stayed on the picker while the Mac was
+polling its diagnostic USB interface. The same installed bytes subsequently
+booted Android with the Mac passively observing the port. The UEFI command
+loop had an unbounded transfer wait while the picker was open. The single-slot
+menu now returns to its keys and timer if a USB transfer gets no completion
+within 250 ms. It polls the keys before processing the next USB command. A
+mock-controller check covered a missing completion, a successful reply, the
+existing live-kernel timeout and the separate wait for a USB connection.
+
+The revised resident image was read back in full. Its SHA-256 is
+`480a7b29013221721f075c00f6c3b059bd18528d60040eeaf871bfa483bea185`;
+the original Recovery hash still matched. In that boot the Mac received the
+menu status at 9.62 s after the bootloader reboot request, saw the menu USB
+interface disappear at 14.18 s, and reached Android ADB at 23.81 s. MIUI
+reported boot completion at 39.99 s. These timestamps measure USB and OS
+events; they do not time the first screen frame or a physical key release.
+The RPMB listener started, user 0 reached `RUNNING_UNLOCKED`, credential
+encrypted storage was available and the MIUI launcher was in the foreground.
+After locking the phone again, the owner confirmed that MIUI displayed the
+wrong-pattern message and accepted the original pattern.
+
+Power confirms on a debounced release and immediately cancels the selection
+timer. The last menu frame stays visible while the Android loader checks
+the kernel and initramfs and hands control to Linux. Choosing iOS prepares
+the UFS payload before starting XNU. The first OS frame can therefore appear
+later than the button confirmation.
 
 For stock startup, the original image for this phone is in
 `out/xiaomi-mi-10/hardware-usb/daily/stock-boot-backup/boot.img`.
