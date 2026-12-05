@@ -22,8 +22,13 @@ profile=out/xiaomi-mi-10/hardware-usb
 mkdir -p "$profile/daily"
 python3 devices/xiaomi-mi-10/experimental/native-usb/tools/build-hardware-profile.py \
   "$UMI_ARCHIVE" "$profile/daily/umi-ios.img" \
-  --battery-kernel "$profile/battery-kernel/battery-cap9.macho"
+  --battery-kernel "$profile/battery-kernel/standby1.macho"
 ```
+
+Since 2026-12-05 the daily kernel is `standby1.macho` (standby, GPU and memory
+scaling; the earlier `battery-cap9.macho` lacks them). The builder also rebuilds
+backboardd's `libhakios.dylib` from `overlays/userland/src/inject.c`, which reports
+the display state to the kernel.
 
 `UMI_ARCHIVE` is the directory containing the pinned UMI build inputs. The
 daily build uses the existing file-picker indices and omits the one-time

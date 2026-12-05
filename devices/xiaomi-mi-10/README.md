@@ -72,6 +72,8 @@ The previous UMI kernel and userland history is retained by the integration merg
 
 **发热定位、按需动态调频 `cpufreq=2` 与 SMB5 交接后 AICL 修复（2026-11-28）。** 针对 `umi-cell-v21` 运行期间设备明显发热的问题（启动即进入 `heavy`、核心峰值 `79.5 °C`、`53` 次降频、电池净电流 `−812` 至 `−1256 mA` 且电池温度 `46.0 °C`），通过临时诊断内核 `umi-cpu-diag1` 每 5 秒采集全核忙碌率与按进程 / 内核线程 CPU 耗时，确认桌面待机状态下 7 核总占用仅 `21%–40%`（平均单核 `3.0%–5.7%`，无恶意后台死循环空转）。真实原因有两项：（1）`cpufreq=1` 将小/大/超大核全程固定在 `1804 / 2419 / 2841 MHz` 最高频率/电压档位，仅靠 `75 °C` 被动阈值才降频，轻载待机即维持 `62.0–72.1 °C`，打开「设置」或触发前台绘制/缓存清理时即冲至 `79.1 °C`；（2）`oem pair-usb` 交接重新枚举 USB 后，SMB5 硬件输入限流跌回 `500/500 mA`（`aicl=0`），而 `umi_smb5_update_icl()` 因配置寄存器 `0x70` 仍保持 `3000 mA` 而提前返回，未重跑 AICL，导致系统长期由电池以约 `1 A` 补充供电并加剧机身与电池升温。本次合入两项修复：（a）新增 `overlays/xnu/files/bsd/dev/umi_cpu_policy.h` 并在 `hakios.cpufreq.c`、`hakios.thermal.c`、`hakios.input.h`、`loader.c`、`loader-hardware-cmdline.patch`、`boot.args` 与 `build-hardware-profile.py` 默认启用 `cpufreq=2` 按需调频（待机回落 `800 / 1000 / 1200 MHz` 目标下限、默认上限 `1600 / 2000 / 2250 MHz`、电池 `>= 43.0 °C` 启用 `1300 / 1550 / 1750 MHz` 温控上限并在降至 `<= 41.0 °C` 满 15 秒后解除）；（b）在 `umi_pm8150b_battery.h` 检测 `target_ma > 500 && settled_ma <= 500 && !(aicl_status & 0x01)` 时限频触发 `RERUN_AICL`（带 3 tick 冷却与最多 3 次重试）。主机策略测试 `python3 devices/xiaomi-mi-10/tools/test-umi-cpu-policy.py` 通过；Mi 10 实机 `umi-cpu-fix1.img`（开机 + 120 秒解锁运行）全程请求频率在待机回落 `787 / 940 / 1190 MHz`，开机最高温度由 `77.9 °C` 降至 `56.6 °C`，桌面待机回落至 `57.0–58.5 °C`（`nominal`，操作瞬时峰值 `67.1 °C`），`heavy` 降频次数降为 **`0` 次**，USB `ICL(settled)` 恢复至 `1350 mA`（`aicl=0x41`）、电池净电流转为 `+397` 至 `+436 mA`（`charging=1`），且无 SIM 卡状态保持正常。
 
+**待机与熄屏发热修复：熄屏待机、GPU 按负载调频、内存带宽按需投票（2026-12-05，`32ca205`）。** cpu-fix1 之后亮屏待机仍为 `57.0–58.5 °C`，熄屏时也是 `60.8→57.7 °C`。原因是 iOS 熄屏只把 CoreBrightness 背光系数设为 0，本移植没有对应通路：面板保持原亮度，`cpufreq=2` 的 `800/1000/1200 MHz` 频率下限不降，RPMh 内存投票常驻 `16383`，GPU 固定 `587 MHz`。修复后 backboardd 按触摸检测模式写入 `kern.hakios.display_on`。熄屏时面板 DCS `0x51` 置 0，取消 CPU 下限并封顶 `1200/1400/1400 MHz`。GPU 每 100 ms 按 3D 核心忙碌度在 `305–587 MHz` 间调频，内存只在亮屏且 GPU/CPU 忙时投 `16383`，其余时间投 `1024`。实机 `umi-standby1`（内存启动）亮屏待机 `44.2–46.9 °C`（内存满档仅占 8% 时间），熄屏 7 分钟以上 CPU `300/710/844 MHz`、`45.7→43.0 °C`，无 GMU、RPMh 或 panic 错误。日常 `run.sh ios` 镜像已换用该内核。[实测与开关](#locked--display-off-standby-heat)
+
 **插卡蜂窝会话稳定性与故障隔离修复（2026-11-28）。** 针对合并镜像插入物理 SIM 卡后偶发无法上网、短信或通话的问题，`umi_pcie2.c` 中 `sdx55_run_data_call()` 此前在交互模式（`seconds == 0`）仅对无卡（`present_mask == 0`）重等待，一旦在插卡或热插拔过渡期间遇到注册超时（`ETIMEDOUT`）、WDA/WDS 配置错误或运行期 `sdx55_data_bearer()` 报错（如 `ENETDOWN`），就会退出会话并联动调用 `sdx55_voice_finish()`、`sdx55_sms_finish()` 与 `umi_commcenter_stop()`。本次在交互模式下保留语音、短信和 `CommCenter` 在线状态并按 5 秒退避重试注册与 WDS 承载（仅当 `CELL_UIM` 报告拔卡或换卡时重置等待并去激活旧 UIM 槽位），同时在 `sdx55_voice_begin()` 重置 `poll_after`/`ims_after = 0`、在 `umi_sdx55_sms.inc` 清理 `sms_worker.subscription`、将 SDX55/通话/蜂窝设置状态同步输出至内核 `printf` / `os_log`，并在 `test-sdx55-data-call.py` 新增 `interactive_hotplug_and_wds_recovery()` 测试。22 项 SDX55 与硬件策略主机测试全部通过；Mi 10 实机 `umi-battery-cell-fix1.img`（SHA-256 `d4b87ac6fb88dd90fe38b6d387b3e909299893868de55b6d387b3e909`，实测卡槽 2 中国联通 `46001` 5G NR SA、`en1` DNS 与 HTTP 200 通过、SMS 接收就绪、IMS `registration=2 voice=2`）由用户实测确认打电话、蜂窝上网与发送短信均恢复正常，SMB5 充电（`ICL settled 1150–1200 mA`、`charging`）与 `cpufreq=2` 保持正常。
 
 **存储容量对齐与 SystemGroup 容器权限前置修复（2026-11-29）。** 此前 `libMobileGestaltExtensions.dylib` 的 `NANDSize()` 通过 `IOBSDNameMatching(..., "disk0")` 读取 IOKit `"Size"` 属性，而 `hakios.ufs.c` 未注册 `disk0` 导致 `TotalDiskCapacity` 返回 `-1`；同时 `StorageData.framework`（`STStorageDiskMonitor`）通过 `getattrlist("/", {ATTR_VOL_SIZE | ATTR_VOL_SPACEFREE})` 读取只读根文件系统 `system.apfs`（`2,889,625,600` 字节，约 `2.89 GB`），与基于 `/dev/ufs_data`（`/private/var`，`73,014,444,032` 字节）的可用空间及「设置 → 通用 → 关于本机」显示严重不一致。本次修复分两部分合入仓库：（1）在 [overlays/xnu/hakios.ufs-disk0.patch](overlays/xnu/hakios.ufs-disk0.patch) 中为 `iokit/Kernel/hakios.stubs.cpp` 新增 `hakios_register_disk0(uint64_t size_bytes)`，并在 `bsd/dev/hakios.ufs.c` 新增 `hakios_ufs_register_disk0()` 于初始与二次 `hakios_ufs_init()`（IOKit 平台就绪后）按 `ufs_part_bytes(ufs_volume_part)`（或 `"darwin"` 分区）向 IOKit 注册带 `"BSD Name"="disk0"` 与 64 位 `"Size"` 属性的 `disk0` IOService；（2）新增 [overlays/userland/src/umi_storage_settings.m](overlays/userland/src/umi_storage_settings.m) 并由 `build-hardware-profile.py` 编入 `lib/umi-gps-ui.dylib`，按需在 `Preferences` 加载时 hook `STStorageDiskMonitor`（`init` 与 `updateDiskSpace`）及 `PSGAboutDataSource`（`_setValue:forSpecifierWithKey:`），统一通过 `getattrlist("/private/var", ...)` 同步 `_deviceSize`、`STStorageSpace` 与 `User Data Capacity`。Mi 10 实机启动 `umi-battery-cap1.img`（`sha256: 55a36ec03a887a00b6008441cb313a6e969b387f2795c906c31647e7c48630a8`）已验证通过配对 USB 读取 `TotalDiskCapacity = 73014444032`（精确等于 `TotalDataCapacity 70137794560 + TotalSystemCapacity 2876649472`）、「关于本机」显示 `73 GB`（可用 `71.41 GB`）、「iPhone 储存空间」显示 `TOT: 73.01 GB / USE: 2.14 GB / AVL: 70.87 GB`（UI `2.14 GB of 73 GB used on device`）。针对实机核查发现的后续两项问题（`-[STStorageDiskMonitor updateDiskSpace]` 实为 `void` 返回并写入 `_storageSpace` 导致 `cap1` 将 `Purgeable` 覆盖为 `0 KB`，以及持久 HFS 卷上 `/private/var/containers/Shared/SystemGroup/*` 存在 `-2/-2` / `000` 或属主异常导致 `installcoordinationd`、`AssetCacheLocatorService`、`analyticsd`、`bluetoothd` 等服务持续报 `Code=13` `Permission denied`），在 `umi_storage_settings.m` 改用 `void` 原函数签名并经 `object_getIvar` 与 `_purgeableBytes` / `purgeableBytes` 保留原可清理空间，同时新增 [systemgroup-repair.c](experimental/native-usb/tools/systemgroup-repair.c) 并接入 [build-hardware-profile.py](experimental/native-usb/tools/build-hardware-profile.py) 在 `exec /sbin/launchd.ios` 前运行 `/redwood/bin/systemgroup-repair` 修正各已知 SystemGroup 容器属主（`mobile:501`、`_analyticsd:263`、`_iconservices:276`、`root:0`）与最小遍历权限；`umi-battery-cap2.img`（`sha256: b39976959841f7f9f4e07945a5810fdb0bf45cb44d6af7db3d9bdeefe6ecdb99`）已完成 `-Wall -Wextra -Werror` 编译打包、APFS `apfsck -cw` 与全部 25 项宿主机测试，待下一次实机启动核验 `Purgeable` 数值与 `SystemGroup` 守护进程日志。
@@ -207,7 +209,8 @@ XL_SECS=1800 devices/xiaomi-mi-10/run.sh run
 phone lock with the earlier UMI workspace and refuses to fall back to a POCO
 kernel or loader. Nothing is flashed. The default arguments are in `boot.args`;
 they keep touch, keys, haptics, audio, GPU, scan synchronization, Wi-Fi, Bluetooth,
-and all eight cores. Stock maximum GPU frequency remains 587 MHz.
+and all eight cores. The GPU scales between 305 MHz and the stock maximum of 587 MHz
+(see [standby heat](#locked--display-off-standby-heat)).
 
 For live USB logs, use `bootcpu=7 cpus=7` instead of the eight-core pair in
 `boot.args`. `XL_FOLLOW=5 XL_FOLLOW_KEEP=1` retains timing snapshots. `thermal=2`
@@ -562,6 +565,77 @@ XNU CPU load was 2.4%, the median CPU hotspot was 55.8°C, and the battery
 reading held at 38°C. The screen locked later in the run, so only that initial
 interval was used for the unlocked idle measurements. The phone returned to
 Android after the test.
+
+### Locked / display-off standby heat
+
+The 2026-11-28 `umi-cpu-fix1` log showed the phone as hot with the display off
+as on: during a 54-second display-off interval the CPU requested
+`787/940/1516 MHz` and the hottest sensor read `60.8 → 57.7 °C`, the same
+as on the unlocked home screen. iOS turns the display off with CoreBrightness's
+backlight factor, which on an iPhone reaches the display driver's backlight.
+`MiniIOMobileFramebuffer` has none, so nothing reached the panel or the kernel:
+
+- the AMOLED kept its DCS `0x51` brightness;
+- `cpufreq=2` kept its `800/1000/1200 MHz` floor;
+- the RPMh memory vote stayed at the maximum `16383` (MC0/SH0), holding DDR
+  and its bus at their top clock and voltage.
+
+Fix:
+
+- backboardd's hook (`overlays/userland/src/inject.c`) reports the display
+  state via the new `kern.hakios.display_on` sysctl. The touch detection mode
+  follows iOS's display state exactly in that log (`0xfe`/`0xff` with every
+  `backlight factor:0`; `0x1`, `0x101` or `0` with every factor 1). Off is
+  reported only after the display has been on once.
+- Display off: `hakios.display.c` sends DCS `0x51` level 0 and restores the
+  user's level when the display comes back on. `hakios.cpufreq.c` removes the
+  CPU floor and caps the groups at `1200/1400/1400 MHz`
+  (`umi_cpu_standby_limits()`).
+- GPU speed by demand (`hakios.adreno.c`, `umi_gpu_policy.h`): a kernel thread
+  samples the 3D core's own busy time every 100 ms (the always-on counter it
+  writes around each submission). It sends the GMU the same
+  `HFI_GX_BW_PERF_VOTE` message the start sends, under HakiosGPU's lock between
+  submissions. The level rises one step from 65% busy, two from 90%, and falls
+  one step after three samples under 30%, across 305–587 MHz. Three refused
+  votes stop the scaling. `adreno_dcvs=0` or an explicit `adreno_speed=N`
+  keeps a fixed speed.
+- Memory vote by demand (`hakios.cpufreq.c`, `umi_ddr_wanted_vote()`): the
+  full `16383` holds while the display is on and the GPU (busy ≥15% or above its
+  lowest level) or a CPU group (≥70%) was busy within `ddr_hold_ms` (default
+  2000). Otherwise the vote drops to `ddr_low` (default `1024`, the loader's level,
+  measured at the firmware's 12.0–12.4 GB/s). It always drops with the display
+  off. Writes take `hakios_rsc_lock`, and three failures stop further lowering.
+  `ddr_demand=0` restores the old always-full vote with the screen on, and
+  `ddr_low=0` disables lowering.
+- `umi_standby=0` turns off the panel and display-off limits. The 30-second
+  thermal line now includes the memory vote, and the GPU minute line includes
+  its current speed.
+- `python3 devices/xiaomi-mi-10/tools/test-umi-cpu-policy.py` covers the
+  CPU, GPU, and memory policies.
+
+Commit `32ca205`. On 2026-12-05, `umi-standby1` was RAM-booted with `fastboot boot` on the Mi 10.
+The image was the daily UFS image with only the kernel and `libhakios.dylib`
+replaced. Logs came from paired `syslog_relay` over 6 × 175 s, with USB
+connected:
+
+| State | CPU request (MHz) | GPU | Memory vote | Hottest CPU sensor |
+| --- | --- | --- | --- | --- |
+| 11-28 `cpu-fix1`, home screen idle | 787/940/1190 | 587 fixed | 16383 | 57.0–58.5 °C |
+| 11-28 `cpu-fix1`, display off | 787/940/1516 | 587 fixed | 16383 | 60.8 → 57.7 °C |
+| `standby1`, screen on, idle | 787/940/1190 | 305 MHz | 1024; full 8% of 647 s | 44.2–46.9 °C |
+| `standby1`, display off for 7+ min | 300/710/844 | 305 MHz | 1024 | 45.7 → 43.0 °C |
+
+The GPU sensors read 41–44 °C. Display off and wake by the power button
+both followed iOS. The log has no GMU, RPMh, or panic errors. Not yet
+checked: whether the panel looked fully black, heavy GPU loads such as games
+and video, and battery temperature after handoff (not reported). The
+ambient temperature differed from 11-28.
+
+The daily `run.sh ios` image (`out/xiaomi-mi-10/hardware-usb/daily/umi-ios.img`)
+was rebuilt from the same kernel (`battery-kernel/standby1.macho`). Its kernel and
+helper volume match the tested image byte for byte. The previous daily image is
+kept in `daily/pre-standby1/`. The boot menu flashed in the phone's `boot`
+partition still carries the earlier iOS kernel until it is rebuilt and written again.
 
 ## Known issue: Translate voice input
 
