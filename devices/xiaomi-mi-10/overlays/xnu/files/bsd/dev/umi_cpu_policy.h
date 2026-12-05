@@ -61,4 +61,17 @@ umi_cpu_target_row(int current, int floor, int cap, int busy, unsigned *light_sa
 	return current - floor < 2 ? floor : current - 2;
 }
 
+/*
+ * Display off (standby): no frames to keep smooth, so no floor -- idle groups fall to the bottom
+ * of their tables -- and a lower ceiling for whatever runs in the background. dark_cap is the row
+ * of the standby ceiling (< 0: none). Never raises cap or floor.
+ */
+static inline void
+umi_cpu_standby_limits(bool dark, int dark_cap, int *cap, int *floor)
+{
+	if (!dark || *cap < 0) return;
+	if (dark_cap >= 0 && dark_cap < *cap) *cap = dark_cap;
+	*floor = 0;
+}
+
 #endif

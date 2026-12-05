@@ -231,10 +231,14 @@ thermal_thread(__unused void *arg, __unused wait_result_t wr)
 		ticks++;
 		if (adaptive && (ticks == 1 || ticks % (30000 / THERMAL_TICK_MS) == 0)) {
 			char b[16];
-			tell("thermal: CPU requests %u/%u/%u MHz, battery %s C, hottest %s at %s C\n",
+			uint32_t memory = 0;
+#ifdef HAKIOS_CPUFREQ
+			memory = hakios_ddr_vote_now();
+#endif
+			tell("thermal: CPU requests %u/%u/%u MHz, memory vote %u, battery %s C, hottest %s at %s C\n",
 			    hakios_cpufreq_khz(0, hakios_cpufreq_current(0)) / 1000,
 			    hakios_cpufreq_khz(1, hakios_cpufreq_current(1)) / 1000,
-			    hakios_cpufreq_khz(2, hakios_cpufreq_current(2)) / 1000,
+			    hakios_cpufreq_khz(2, hakios_cpufreq_current(2)) / 1000, memory,
 			    tenths_text(battery < -2000 ? THERMAL_INVALID : battery, b, sizeof(b)),
 			    gov.hottest >= 0 ? hakios_thermal_zones[gov.hottest].name : "-", tenths_text(gov.hottest_temp, a, sizeof(a)));
 		}

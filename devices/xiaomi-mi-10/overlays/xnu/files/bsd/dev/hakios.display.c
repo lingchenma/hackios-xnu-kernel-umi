@@ -25,6 +25,7 @@
 #include <kern/locks.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
+#include <os/atomic_private.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <pexpert/device_tree.h>
@@ -313,6 +314,25 @@ static int brightness_permille = UMI_BL_DEFAULT_PERMILLE;
 static uint32_t brightness_last_level;
 static unsigned brightness_logged;
 
+/*
+ * Standby. iOS turns the display "off" with CoreBrightness's backlight factor, which on an iPhone
+ * goes to the display driver's own backlight; this framebuffer has none, so nothing reached the
+ * panel: the AMOLED kept its brightness, and the CPU floor and the maximum memory vote stayed as
+ * if the screen were on -- the phone ran as hot locked as unlocked (57-61 C, 2026-11-28 cpu-fix1).
+ * backboardd's hook (inject.c) now reports the display state here; while it is off the panel gets
+ * DCS 0x51 level 0, and hakios.cpufreq.c lowers the CPU limits and the memory vote.
+ * Boot-arg umi_standby=0: the state is recorded but the panel and the clocks are left alone.
+ */
+static int display_dark;
+static uint32_t display_standby = 1;
+static unsigned display_dark_logged;
+
+int
+hakios_display_dark(void)
+{
+	return display_standby && os_atomic_load(&display_dark, relaxed);
+}
+
 SYSCTL_DECL(_kern_hakios);
 
 static int
@@ -330,7 +350,8 @@ sysctl_brightness(__unused struct sysctl_oid *oidp, __unused void *arg1, __unuse
 	lck_mtx_lock(&brightness_mtx);
 	brightness_permille = value;
 	level = umi_permille_to_level(value);
-	if (level != brightness_last_level) {
+	/* While iOS has the display off the panel stays dark; the level is sent when it comes back on. */
+	if (!hakios_display_dark() && level != brightness_last_level) {
 		int ok = umi_dsi_send_backlight(level);
 		if (ok) {
 			brightness_last_level = level;
@@ -347,6 +368,55 @@ sysctl_brightness(__unused struct sysctl_oid *oidp, __unused void *arg1, __unuse
 
 SYSCTL_PROC(_kern_hakios, OID_AUTO, brightness, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, sysctl_brightness, "I", "display brightness in permille (0..1000)");
+
+static int
+sysctl_display_on(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int value = !os_atomic_load(&display_dark, relaxed), error;
+	static bool parsed;
+
+	error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
+	if (error != 0 || req->newptr == 0) {
+		return error;
+	}
+	lck_mtx_lock(&brightness_mtx);
+	if (!parsed) {
+		parsed = true;
+		PE_parse_boot_argn("umi_standby", &display_standby, sizeof(display_standby));
+	}
+	bool dark = value == 0;
+	if (dark != (bool)os_atomic_load(&display_dark, relaxed)) {
+		/* Waking: mark lit first, so a brightness write racing with this one is not held back. */
+		uint32_t level = dark ? 0 : umi_permille_to_level(brightness_permille);
+		int ok = 1;
+
+		if (!dark) {
+			os_atomic_store(&display_dark, 0, relaxed);
+		}
+		if (display_standby && umi) {
+			ok = umi_dsi_send_backlight(level);
+			if (ok) {
+				brightness_last_level = level;
+			} else if (!dark) {
+				brightness_last_level = 0;      /* force the next brightness write through */
+			}
+		}
+		if (dark) {
+			os_atomic_store(&display_dark, 1, relaxed);
+		}
+		if (display_dark_logged < 32 || !ok) {
+			display_dark_logged++;
+			printf("display: iOS turned the display %s%s; panel level %u (%s)\n", dark ? "off" : "on",
+			    display_standby ? "" : " (umi_standby=0: panel and clocks left alone)", level,
+			    !display_standby || !umi ? "not sent" : ok ? "ok" : "FAILED");
+		}
+	}
+	lck_mtx_unlock(&brightness_mtx);
+	return 0;
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, display_on, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_display_on, "I", "1 while iOS has the display on; 0 darkens the panel and enters standby limits");
 
 static int
 command_scan_start(void)

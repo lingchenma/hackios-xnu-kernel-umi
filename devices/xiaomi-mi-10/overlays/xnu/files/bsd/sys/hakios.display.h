@@ -27,6 +27,7 @@ int hakios_display_wait_lines(uint32_t first, uint32_t last, uint64_t limit_ns);
 uint64_t hakios_display_next_frame_ns(void);                   /* until the next frame's first line */
 int hakios_display_command_mode(void);
 int hakios_display_wait_copy(uint64_t copy_ns, uint64_t limit_ns);
+int hakios_display_dark(void);                                 /* 1 while iOS has the display off (kern.hakios.display_on=0) */
 
 #ifdef __cplusplus
 }

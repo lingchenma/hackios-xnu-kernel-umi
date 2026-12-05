@@ -177,6 +177,8 @@ int hakios_cpufreq_current(uint32_t domain);
 uint32_t hakios_cpufreq_khz(uint32_t domain, int row);
 void hakios_cpufreq_cap(uint32_t domain, int row);
 bool hakios_cpufreq_adapt(const int caps[3], int battery_tenths);
+void hakios_ddr_busy(void);            /* the memory's full vote for a while (GPU or CPU at work) */
+uint32_t hakios_ddr_vote_now(void);    /* the memory vote in force, 0: none of ours */
 void hakios_thermal_init(void);
 void hakios_adreno_init(void);         /* boot-arg adreno=N: the first N steps of waking the phone's GPU */
 void hakios_adreno_quiesce(void);      /* on the way back to the loader: the GPU block stopped, out of our memory */
@@ -236,6 +238,7 @@ uint32_t hakios_gpu_last(void);
 void hakios_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
 void hakios_gpu_report(const char *why);
 void hakios_gpu_stop(void);
+int hakios_gpu_dcvs_tick(bool *memory);  /* a sample of the speed by demand, the clients' lock held */
 #endif
 
 #endif /* _SYS_HAKIOS_INPUT_H_ */

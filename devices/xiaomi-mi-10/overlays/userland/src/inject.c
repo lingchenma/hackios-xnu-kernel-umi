@@ -898,6 +898,51 @@ service_copy_property(__unused void *target, void *refcon, __unused IOHIDService
 #define TOUCH_MODE_OFF          0xff
 static volatile int touch_mode;
 
+/*
+ * The display's state for the kernel (kern.hakios.display_on), which darkens the panel and lowers
+ * the CPU and memory clocks while it is off. iOS's own "off" is CoreBrightness's backlight factor,
+ * which has no way to the panel here. The touch detection mode follows it exactly (2026-11-28
+ * cpu-fix1: 0xff/0xfe with every "backlight factor:0", 0x1, 0x101 or 0 with every factor 1), and
+ * this file already receives it. Fail-safe: only 0xfe/0xff mean off, and not before the display
+ * has been on once, so a boot that never gets that far keeps its picture.
+ */
+static dispatch_queue_t display_queue;
+static bool display_seen_on;
+static int display_reported = -1;
+
+static void
+display_follow_touch_mode(int mode)
+{
+	int low = mode & 0xff, on;
+
+	if (low == TOUCH_MODE_WAKE || low == TOUCH_MODE_OFF) {
+		if (!display_seen_on) {
+			return;
+		}
+		on = 0;
+	} else {
+		display_seen_on = true;
+		on = 1;
+	}
+	if (on == display_reported) {
+		return;
+	}
+	display_reported = on;
+	if (display_queue == NULL) {
+		display_queue = dispatch_queue_create("hakios.display-power", DISPATCH_QUEUE_SERIAL);
+	}
+	/* the kernel may wait out a panel refresh to send the command: not on the event server's thread */
+	dispatch_async(display_queue, ^{
+		int value = on;
+
+		if (sysctlbyname("kern.hakios.display_on", NULL, NULL, &value, sizeof(value)) != 0) {
+			say("hakios: display: kern.hakios.display_on=%d: %s\n", value, strerror(errno));
+		} else {
+			say("hakios: display: %s (touch detection mode %#x)\n", value ? "on" : "off, standby", mode);
+		}
+	});
+}
+
 /* What the event server tells a service of ours: said once per name, to learn what there is. */
 static Boolean
 service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceClientRef service, CFStringRef key,
@@ -920,6 +965,7 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
 			say("hakios: input: touch detection mode %#x\n", mode);
 		}
 		touch_mode = mode;
+		display_follow_touch_mode(mode);
 	}
 	if (told == NULL) {
 		told = CFSetCreateMutable(NULL, 0, &kCFTypeSetCallBacks);

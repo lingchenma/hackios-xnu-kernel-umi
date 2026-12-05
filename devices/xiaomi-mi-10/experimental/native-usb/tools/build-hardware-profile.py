@@ -221,6 +221,16 @@ def make_helper(full, paired, tmp, check_tools, sdk, crash_reports=False, inspec
                     '-framework', 'CoreFoundation', '-framework', 'IOKit', '-weak_framework', 'MobileContainerManager',
                     '-weak_framework', 'MobileKeyBag', sources / 'inject_bluetooth.c', sources / 'umi_bluetooth_cache.m',
                     '-o', dest / bluetooth], check=True)
+    # backboardd's hooks (display state for standby, brightness, touch) from the current overlay, as
+    # userland/build.sh builds them: the archived library predates kern.hakios.display_on.
+    libhakios = 'lib/libhakios.dylib'
+    require(libhakios in records, 'missing archived libhakios')
+    subprocess.run([REPO / 'xnu-deps/host/bin/xnu-clang', '-arch', 'arm64',
+                    '-isysroot', REPO / 'xnu-deps/theos-mac/sdks/iPhoneOS16.5.sdk', '-O1',
+                    '-I', REPO / 'userland/src', '-dynamiclib', '-install_name', '/redwood/' + libhakios,
+                    '-framework', 'CoreFoundation', '-framework', 'IOKit', '-lobjc',
+                    '-o', dest / libhakios, sources / 'inject.c'], check=True,
+                   env=dict(os.environ, PATH=str(REPO / 'xnu-deps/host/bin') + ':' + os.environ['PATH']))
     usagetracking = 'lib/umi-usagetracking.dylib'
     subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64-apple-ios16.5',
                     '-miphoneos-version-min=16.5', '-isysroot', sdk, '-Wall', '-Wextra', '-Werror',

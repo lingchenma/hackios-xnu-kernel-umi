@@ -96,6 +96,7 @@
  * vendor kernel agrees on every offset used here, and is the only source for the frequency counter.
  */
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
@@ -104,6 +105,7 @@
 #include <sys/stat.h>
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
+#include "umi_gpu_policy.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
@@ -2282,6 +2284,7 @@ struct hfi_bw_table {
 
 static uint32_t hfi_number;
 static bool post_mortem_done;
+static bool hfi_quiet;                  /* a runtime speed vote: only failures and the GMU's errors are said */
 
 /* Everything waiting in a queue of the GMU's; true if the answer to the message numbered `number` was among it. */
 static bool
@@ -2309,7 +2312,7 @@ hfi_receive(unsigned which, uint32_t number, uint32_t *verdict)
 			if ((message[0] & 0xff) == HFI_ERROR) {         /* vendor's adreno_a6xx_receive_err_req */
 				printf("adreno: %u: THE GMU REPORTS AN ERROR: %u, %u, \"%s\"\n", step, message[1] >> 16,
 				    message[1] & 0xffff, (const char *)&message[2]);
-			} else {
+			} else if (!hfi_quiet) {
 				printf("adreno: %u: the GMU says (queue %u, %u words): %#x %#x %#x %#x %#x %#x\n", step, which, words,
 				    message[0], message[1], message[2], message[3], message[4], message[5]);
 			}
@@ -2393,7 +2396,9 @@ hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
 	bool answered = false;
 
 	message[0] = id | words << 8 | number << 20;
-	printf("adreno: %u: about to send the GMU %s: message %u, %u words, number %u\n", step, what, id, words, number);
+	if (!hfi_quiet) {
+		printf("adreno: %u: about to send the GMU %s: message %u, %u words, number %u\n", step, what, id, words, number);
+	}
 	snprintf(last_write, sizeof(last_write), "step %u sent the GMU message %u (%s)", step, id, what);
 	hold(true);
 	for (uint32_t i = 0; i < (words + 3) / 4 * 4; i++) {
@@ -2426,7 +2431,9 @@ hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
 		}
 		return false;
 	}
-	printf("adreno: %u: the GMU accepts %s\n", step, what);
+	if (!hfi_quiet) {
+		printf("adreno: %u: the GMU accepts %s\n", step, what);
+	}
 	return true;
 }
 
@@ -2461,7 +2468,23 @@ static struct block gpu = { "gpu", 0x03d00000, 0x40000 };
 #define GMU_CORE_REQUEST        (1u << 30)      /* of host2gmu_intr_set: keep the 3D core up for us; bit 31: no more */
 #define GMU_CORE_GRANTED        (1u << 31)      /* of gmu2host_intr_info */
 
-static uint32_t core_khz;               /* the 3D core's speed, as asked of the GMU */
+static uint32_t core_khz;               /* the 3D core's highest speed, as asked of the GMU at the start */
+
+/*
+ * The 3D core's speed by demand (UMI; boot-arg adreno_dcvs=0: the fixed speed of before; an
+ * explicit adreno_speed=N fixes it too). Every UMI_GPU_SAMPLE_MS a thread of this file
+ * (dcvs_thread) measures how much of that time the core worked and sends the GMU the level wanted
+ * (umi_gpu_policy.h), the message the start already sends once and Linux's a6xx_hfi_set_freq
+ * sends at run time. The level was fixed at the stock maximum, 587 MHz at RPMh nominal: the GPU's
+ * rail stayed at its highest voltage on an idle home screen.
+ */
+static uint32_t level_khz[16];
+static uint32_t level_count;
+static int dcvs_level = -1, dcvs_highest = -1;
+static bool dcvs_on;
+static unsigned dcvs_light, dcvs_refusals;
+static uint32_t dcvs_changes;
+static uint64_t dcvs_ticks, dcvs_since;
 
 /*
  * What the vendor's driver sends at this point (a6xx_hfi_start; Linux the same with fewer
@@ -2539,13 +2562,22 @@ step_core_power(void)
 		return false;
 	}
 
+	uint32_t dcvs = umi_a650 ? 1 : 0;
 	if (PE_parse_boot_argn("adreno_speed", &speed, sizeof(speed)) && speed >= 1 && speed < perf.gpu_levels) {
 		vote[2] = speed;
+		dcvs = 0;                               /* a speed asked for by name stays */
 	}
 	if (vote[2] >= perf.gpu_levels) {
 		vote[2] = 1;
 	}
 	core_khz = speeds[vote[2]].khz;
+	PE_parse_boot_argn("adreno_dcvs", &dcvs, sizeof(dcvs));
+	level_count = perf.gpu_levels;
+	for (unsigned i = 0; i < level_count && i < 16; i++) {
+		level_khz[i] = speeds[i].khz;
+	}
+	dcvs_level = dcvs_highest = (int)vote[2];
+	dcvs_on = dcvs != 0 && dcvs_highest > 1;
 	printf("adreno: %u: the speed wanted: %u MHz\n", step, core_khz / 1000);
 	announce("send the GMU its tables (speeds and supply levels, bus votes), \"start\", and the speed wanted; "
 	    "from here on it casts votes in RPMh by itself");
@@ -3690,6 +3722,7 @@ gpu_times(void)
 			}
 			gpu_timed_by[by]++;
 			gpu_ticks += ticks;
+			dcvs_ticks += ticks;
 			gpu_timed_count++;
 		}
 	}
@@ -3709,6 +3742,108 @@ hakios_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
 	bzero(gpu_timed_by, sizeof(gpu_timed_by));
 	gpu_ticks = 0;
 	gpu_timed_count = 0;
+}
+
+/* ---- the 3D core's speed by demand (see dcvs_level) ------------------------------------------------- */
+
+/* One speed vote at run time, as at the start: answered by the GMU, or the speed stays. */
+static bool
+gpu_vote_level(int level)
+{
+	uint32_t vote[4] = { 0, 1, (uint32_t)level, HFI_NO_INDEX };
+	uint32_t saved = step;
+	bool ok;
+
+	step = 0;                               /* (no announcing pause: these are not the bring-up's steps) */
+	hfi_quiet = true;
+	ok = hfi_send("a speed", HFI_GX_BW_PERF_VOTE, vote, 4);
+	hfi_quiet = false;
+	step = saved;
+	return ok;
+}
+
+/*
+ * A sample (HakiosGPUTick(), with the clients' lock held): how busy the core was since the last,
+ * and the level that calls for. *memory: whether the GPU is a reason for the memory's full speed.
+ */
+int
+hakios_gpu_dcvs_tick(bool *memory)
+{
+	uint64_t now = mach_absolute_time(), ns;
+	int busy;
+
+	*memory = false;
+	if (!gpu_kept || core_stuck) {
+		return -1;
+	}
+	gpu_times();
+	if (dcvs_since == 0) {
+		dcvs_since = now;
+		dcvs_ticks = 0;
+		return -1;
+	}
+	absolutetime_to_nanoseconds(now - dcvs_since, &ns);
+	busy = umi_gpu_busy_percent(dcvs_ticks, ns);
+	dcvs_since = now;
+	dcvs_ticks = 0;
+	if (dcvs_on) {
+		int target = umi_gpu_target_level(dcvs_level, 1, dcvs_highest, busy, &dcvs_light);
+
+		if (target != dcvs_level) {
+			if (gpu_vote_level(target)) {
+				if (dcvs_changes++ < 16) {
+					printf("adreno: GPU %u%% busy: %u -> %u MHz\n", busy, level_khz[dcvs_level] / 1000,
+					    level_khz[target] / 1000);
+				}
+				dcvs_level = target;
+			} else if (++dcvs_refusals >= 3) {
+				dcvs_on = false;
+				printf("adreno: the GMU refused three speed votes: the speed stays at %u MHz\n",
+				    level_khz[dcvs_level] / 1000);
+			}
+		}
+	}
+	*memory = umi_gpu_wants_memory(dcvs_level, 1, busy);
+	return busy;
+}
+
+extern bool HakiosGPUTick(void);       /* hakios.gpu.cpp: the sample above, under the clients' lock */
+#ifdef HAKIOS_CPUFREQ
+extern void hakios_ddr_busy(void);      /* hakios.cpufreq.c: the memory's full speed for a while */
+#endif
+
+static void
+dcvs_thread(__unused void *arg, __unused wait_result_t wr)
+{
+	printf("adreno: speed by demand: %u to %u MHz, a sample every %u ms (adreno_dcvs=0: fixed)\n",
+	    level_khz[1] / 1000, level_khz[dcvs_highest] / 1000, UMI_GPU_SAMPLE_MS);
+	while (gpu_kept) {
+		delay_for_interval(UMI_GPU_SAMPLE_MS, NSEC_PER_MSEC);
+		bool memory = HakiosGPUTick();
+#ifdef HAKIOS_CPUFREQ
+		/* (outside the clients' lock: the vote may wait for RPMh) */
+		if (memory) {
+			hakios_ddr_busy();
+		}
+#else
+		(void)memory;
+#endif
+	}
+}
+
+static void
+dcvs_start(void)
+{
+	thread_t thread;
+
+	if (level_count < 2 || dcvs_highest < 1) {
+		return;
+	}
+	if (kernel_thread_start(dcvs_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	} else {
+		printf("adreno: no thread for the speed by demand: the speed stays at %u MHz\n", core_khz / 1000);
+	}
 }
 
 /*
@@ -3824,9 +3959,11 @@ hakios_adreno_minute(void)
 			}
 		}
 	}
-	printf("adreno: the GPU's sensors read %d.%d and %d.%d degrees; its clock is set to %u MHz\n", tenths[0] / 10,
-	    tenths[0] % 10 < 0 ? -(tenths[0] % 10) : tenths[0] % 10, tenths[1] / 10,
-	    tenths[1] % 10 < 0 ? -(tenths[1] % 10) : tenths[1] % 10, core_khz / 1000);
+	printf("adreno: the GPU's sensors read %d.%d and %d.%d degrees; its clock is set to %u MHz (highest %u, %s, %u changes)\n",
+	    tenths[0] / 10, tenths[0] % 10 < 0 ? -(tenths[0] % 10) : tenths[0] % 10, tenths[1] / 10,
+	    tenths[1] % 10 < 0 ? -(tenths[1] % 10) : tenths[1] % 10,
+	    dcvs_level >= 0 && (uint32_t)dcvs_level < level_count ? level_khz[dcvs_level] / 1000 : core_khz / 1000,
+	    core_khz / 1000, dcvs_on ? "by demand" : "fixed", dcvs_changes);
 }
 
 /* ---- beside the steps: what the firmware left the display doing (boot-arg display_probe=1) ---------------- */
@@ -4091,6 +4228,7 @@ hakios_adreno_init(void)
 			quiet = true;
 			printf("adreno: THE GPU STAYS ON for the system to draw with: the service HakiosGPU\n");
 			HakiosGPUStart();
+			dcvs_start();
 			return;
 		}
 		if (!by_itself) {

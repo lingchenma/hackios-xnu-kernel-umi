@@ -10,6 +10,7 @@
  * Register layout: Linux drivers/cpufreq/qcom-cpufreq-hw.c ("epss" variant).
  */
 #include <kern/clock.h>
+#include <kern/locks.h>
 #include <kern/thread.h>
 #include <os/atomic_private.h>
 #include <libkern/libkern.h>
@@ -18,15 +19,18 @@
 #include <pexpert/pexpert.h>
 #include <sys/hakios.input.h>
 #include <sys/hakios.board.h>
+#include <sys/hakios.display.h>
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
 #include "umi_cpu_policy.h"
+#include "umi_gpu_policy.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern void loader_log_putc(char c);
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
+extern lck_mtx_t hakios_rsc_lock;              /* RPMh's command slots, shared with umi_rpmh.c and the DSPs' drivers */
 
 /*
  * The loader's log as well: this runs early, and the kernel's own log of a run keeps only its end. With
@@ -97,6 +101,22 @@ static uint64_t battery_cool_interval;
 static const uint32_t adaptive_floor_khz[EPSS_DOMAINS] = { 800000, 1000000, 1200000 };
 static const uint32_t adaptive_top_khz[EPSS_DOMAINS] = { 1600000, 2000000, 2250000 };
 static const uint32_t adaptive_warm_khz[EPSS_DOMAINS] = { 1300000, 1550000, 1750000 };
+/* display off: background work only (hakios_display_dark(); see umi_cpu_standby_limits()) */
+static const uint32_t adaptive_dark_khz[EPSS_DOMAINS] = { 1200000, 1400000, 1400000 };
+
+static void ddr_update(void);
+#define DDR_CPU_BUSY            70      /* % of a group's busiest core: the CPU asks for the memory's full speed */
+
+/* the display state (bsd/dev/hakios.display.c), where there is one */
+static bool
+display_dark(void)
+{
+#ifdef HAKIOS_UMI
+	return hakios_display_dark() != 0;
+#else
+	return false;
+#endif
+}
 
 static int
 row_for_limit(uint32_t domain, int top, uint32_t khz)
@@ -179,7 +199,10 @@ void hakios_cpufreq_cap(uint32_t domain, int row)
 /* Called only by the thermal worker, which owns all runtime EPSS writes. */
 bool hakios_cpufreq_adapt(const int caps[EPSS_DOMAINS], int battery)
 {
-	if (!adaptive_freq) return false;
+	if (!adaptive_freq) {
+		ddr_update();                   /* (without the load, only the display decides) */
+		return false;
+	}
 	static uint64_t previous_time, previous_idle[MAX_CPUS];
 	static bool sampled[MAX_CPUS];
 	static struct umi_cpu_battery_policy battery_policy;
@@ -201,14 +224,29 @@ bool hakios_cpufreq_adapt(const int caps[EPSS_DOMAINS], int battery)
 	previous_time = now;
 	bool was_warm = battery_policy.warm;
 	bool warm = umi_cpu_battery_warm(&battery_policy, battery, now, battery_cool_interval);
+	static bool was_dark;
+	bool dark = display_dark();
+	for (unsigned d = 0; d < EPSS_DOMAINS; d++) {
+		if (peak[d] >= DDR_CPU_BUSY) {
+			hakios_ddr_busy();      /* (the vote itself is made below, once) */
+		}
+	}
+	ddr_update();
 	for (unsigned d = 0; d < EPSS_DOMAINS; d++) {
 		if (caps[d] < 0) continue;
 		int cap = warm ? row_for_limit(d, caps[d], adaptive_warm_khz[d]) : caps[d];
 		int floor = row_for_limit(d, cap, adaptive_floor_khz[d]);
+		umi_cpu_standby_limits(dark, row_for_limit(d, caps[d], adaptive_dark_khz[d]), &cap, &floor);
 		int row = umi_cpu_target_row(epss_current[d], floor, cap, peak[d], &light_samples[d]);
 		hakios_cpufreq_cap(d, row);
 	}
 	if (was_warm != warm) tell("cpufreq: battery %d tenths C, warm limits %s\n", battery, warm ? "on" : "off");
+	if (was_dark != dark) {
+		tell("cpufreq: display %s, standby limits %s (now %u/%u/%u MHz)\n", dark ? "off" : "on", dark ? "on" : "off",
+		    hakios_cpufreq_khz(0, epss_current[0]) / 1000, hakios_cpufreq_khz(1, epss_current[1]) / 1000,
+		    hakios_cpufreq_khz(2, epss_current[2]) / 1000);
+		was_dark = dark;
+	}
 	return true;
 }
 
@@ -537,6 +575,13 @@ ddr_slots(void)
 static vm_offset_t ddr_rsc;
 static uint32_t ddr_mc0, ddr_sh0, ddr_acv;
 static bool ddr_voted;
+static uint32_t ddr_full_vote, ddr_low_vote = DDR_REST;        /* ddr_vote=N, ddr_low=N (0: always the full one) */
+static uint32_t ddr_current;                                    /* the vote in force */
+static uint32_t ddr_on_demand = 1;                              /* ddr_demand=0: the full vote whenever the display is on */
+static uint64_t ddr_busy_until, ddr_hold;                       /* ddr_hold_ms=N: how long a busy moment holds the full vote */
+static unsigned ddr_failures, ddr_switches;
+static LCK_GRP_DECLARE(ddr_lck_grp, "hakios-ddr");
+static LCK_MTX_DECLARE(ddr_mtx, &ddr_lck_grp);
 
 static uint32_t
 cmd_db_address(const char *name)
@@ -633,7 +678,81 @@ ddr_raise(void)
 	}
 	ddr_rsc = ml_io_map(RSC_PHYS, RSC_SIZE);
 	ddr_voted = ddr_vote(vote);
+	ddr_full_vote = vote;
+	ddr_current = ddr_voted ? vote : 0;
+	uint32_t hold_ms = 2000;
+	PE_parse_boot_argn("ddr_low", &ddr_low_vote, sizeof(ddr_low_vote));
+	PE_parse_boot_argn("ddr_demand", &ddr_on_demand, sizeof(ddr_on_demand));
+	PE_parse_boot_argn("ddr_hold_ms", &hold_ms, sizeof(hold_ms));
+	ddr_low_vote = MIN(ddr_low_vote, 0x3fff);
+	clock_interval_to_absolutetime_interval(MAX(hold_ms, 250u), NSEC_PER_MSEC, &ddr_hold);
+	ddr_busy_until = mach_absolute_time() + ddr_hold;              /* the boot is busy */
 	tell("ddr: memory bandwidth vote %u on MC0 (%#x) and SH0 (%#x)%s\n", vote, ddr_mc0, ddr_sh0, ddr_voted ? "" : ": FAILED");
+}
+
+/*
+ * The vote at run time. The most there is (16383) keeps the memory and its bus at their top clock
+ * and voltage whether anything is drawn or not; it is what smooth frames need (15.4 GB/s instead
+ * of 12.4, see above), not an idle home screen. So the full vote holds only while the display is
+ * on and the GPU (hakios.adreno.c, a sample every 100 ms) or a group of cores (here, every 250 ms)
+ * has been busy within ddr_hold_ms (2 s); otherwise ddr_low (default DDR_REST, 1024: membench=2
+ * measured that range at the firmware's own 12.0-12.4 GB/s, as the loader runs with), and always
+ * with the display off (umi_gpu_policy.h: umi_ddr_wanted_vote()).
+ * Two threads decide (the GPU's sampler, the thermal worker): ddr_mtx. RPMh's command slots are
+ * shared with umi_rpmh.c and the DSPs' drivers: hakios_rsc_lock for the write. After three failed
+ * writes no lowering is tried any more; the full vote is still restored.
+ */
+void
+hakios_ddr_busy(void)
+{
+	uint64_t until = mach_absolute_time() + ddr_hold;
+
+	if (until > os_atomic_load(&ddr_busy_until, relaxed)) {
+		os_atomic_store(&ddr_busy_until, until, relaxed);
+	}
+	if (os_atomic_load(&ddr_current, relaxed) != ddr_full_vote) {
+		ddr_update();                   /* raise now, not at the next tick */
+	}
+}
+
+uint32_t
+hakios_ddr_vote_now(void)
+{
+	return os_atomic_load(&ddr_current, relaxed);
+}
+
+static void
+ddr_update(void)
+{
+	uint32_t address[2] = { ddr_mc0, ddr_sh0 }, data[2], want;
+	bool dark, busy, done;
+
+	if (!ddr_voted || ddr_rsc == 0 || ddr_low_vote == 0 || ddr_low_vote >= ddr_full_vote) {
+		return;
+	}
+	lck_mtx_lock(&ddr_mtx);
+	dark = display_dark();
+	busy = mach_absolute_time() < os_atomic_load(&ddr_busy_until, relaxed);
+	want = umi_ddr_wanted_vote(dark, busy, ddr_on_demand != 0, ddr_full_vote, ddr_low_vote);
+	if (!ddr_voted || want == ddr_current || (want < ddr_current && ddr_failures >= 3)) {
+		lck_mtx_unlock(&ddr_mtx);
+		return;
+	}
+	data[0] = data[1] = BCM_VOTE(want, want);
+	lck_mtx_lock(&hakios_rsc_lock);
+	done = ddr_voted && ddr_rpmh_write(address, data, 2);
+	lck_mtx_unlock(&hakios_rsc_lock);
+	if (done) {
+		os_atomic_store(&ddr_current, want, relaxed);
+		if (ddr_switches++ < 40) {
+			tell("ddr: memory bandwidth vote %u (%s)\n", want,
+			    dark ? "display off" : want == ddr_full_vote ? "GPU or CPU at work" : "idle");
+		}
+	} else if (++ddr_failures <= 3) {
+		tell("ddr: memory bandwidth vote %u: FAILED%s\n", want,
+		    ddr_failures == 3 ? " (no more lowering; the full vote is still restored)" : "");
+	}
+	lck_mtx_unlock(&ddr_mtx);
 }
 
 /* On the way back to the loader (osfmk/arm64/loader_return.c: loader_return(), whatever the reason; the other processors are stopped) */
