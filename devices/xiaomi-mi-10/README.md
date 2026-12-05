@@ -637,6 +637,46 @@ helper volume match the tested image byte for byte. The previous daily image is
 kept in `daily/pre-standby1/`. The boot menu flashed in the phone's `boot`
 partition still carries the earlier iOS kernel until it is rebuilt and written again.
 
+#### Open checks for the standby fix
+
+These items are not yet confirmed on the phone. Check them first when the
+standby, GPU, or memory changes are suspected:
+
+1. **Panel fully black with the display off.** The `standby1` run confirmed the
+   display-off state only from the kernel side
+   (`cpufreq: display off, standby limits on`). The panel command's result goes
+   to the loader log, not to iOS syslog:
+   `display: iOS turned the display off; panel level 0 (ok|FAILED)`. Look at the
+   locked phone in a dark room or photograph it. If it glows, read that line
+   with a `bootcpu=7 cpus=7` session (`oem log`). `FAILED` means
+   `umi_dsi_send_backlight()` found DSI busy or not in command mode. A dim glow
+   after `ok` means DCS `0x51` level 0 is not black on this panel. In that case
+   send DCS `0x28` (display off) instead, which needs a matching `0x29` on wake.
+   `umi_standby=0` disables the panel change while you check.
+2. **Heavy GPU loads: games, video, fast scrolling.** In `standby1` the GPU
+   stayed at 305 MHz with only light UI, and the scaler logged 4 level changes.
+   Play a 3D game and a full-screen video for several minutes. Then check:
+   `adreno: GPU NN% busy: A -> B MHz` lines (the first 16 changes). The
+   minute line `its clock is set to … (…, N changes)`. HakiosGPU's 5-second
+   `the GPU worked … us on each of …` lines. `ddr: memory bandwidth vote 16383
+   (GPU or CPU at work)`. For stutter, compare one boot with `adreno_dcvs=0`
+   and one with `ddr_demand=0`. If only the first is smooth, lower
+   `UMI_GPU_UP`/`UMI_GPU_JUMP` or raise `UMI_GPU_IDLE_SAMPLES` in
+   `umi_gpu_policy.h`. If only the second is smooth, raise `ddr_hold_ms`. The
+   busy figure counts the core's time per submission (`gpu_exact=1`, after
+   `CP_WAIT_FOR_IDLE`). With `gpu_exact=0` it reads low.
+3. **Longer standby, battery, and current.** The run lasted 7 minutes with USB
+   attached, where temperatures settled near 43 °C. Battery temperature is not
+   reported after the USB handoff (`battery - C`). Measure an unplugged
+   30-minute standby, then compare the percentage drop and the case temperature
+   with Android.
+4. **Wake paths.** The power button and the idle timer worked. Tap-to-wake
+   (`touch detection mode 0xfe`), notifications, and incoming calls with the
+   display off were not exercised.
+5. **The boot menu in the `boot` partition.** It still carries the iOS kernel
+   from before this fix (`480a7b29…`) until a menu image built from
+   `standby1.macho` is written. `run.sh ios` already uses the new kernel.
+
 ## Known issue: Translate voice input
 
 On UMI running iOS 16.5 (20F66), Translate starts capturing microphone samples
