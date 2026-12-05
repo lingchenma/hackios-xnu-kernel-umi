@@ -634,8 +634,9 @@ ambient temperature differed from 11-28.
 The daily `run.sh ios` image (`out/xiaomi-mi-10/hardware-usb/daily/umi-ios.img`)
 was rebuilt from the same kernel (`battery-kernel/standby1.macho`). Its kernel and
 helper volume match the tested image byte for byte. The previous daily image is
-kept in `daily/pre-standby1/`. The boot menu flashed in the phone's `boot`
-partition still carries the earlier iOS kernel until it is rebuilt and written again.
+kept in `daily/pre-standby1/`. The boot menu in the phone's `boot` partition was
+rebuilt with the same kernel and written on 2026-12-05 (SHA-256 `e3296e57…`; see
+[the UEFI notes](uefi/README.md#standby-kernel-in-the-resident-menu-2026-12-05)).
 
 #### Open checks for the standby fix
 
@@ -673,9 +674,10 @@ standby, GPU, or memory changes are suspected:
 4. **Wake paths.** The power button and the idle timer worked. Tap-to-wake
    (`touch detection mode 0xfe`), notifications, and incoming calls with the
    display off were not exercised.
-5. **The boot menu in the `boot` partition.** It still carries the iOS kernel
-   from before this fix (`480a7b29…`) until a menu image built from
-   `standby1.macho` is written. `run.sh ios` already uses the new kernel.
+5. **The boot menu in the `boot` partition.** Done on 2026-12-05: the resident
+   menu (`e3296e57…`) now carries `standby1.macho`. If the menu's iOS entry
+   misbehaves, write `daily/pre-standby1/umi-menu.img` (`480a7b29…`) back to
+   `boot` and compare.
 
 ## Known issue: Translate voice input
 

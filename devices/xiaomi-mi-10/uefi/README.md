@@ -118,7 +118,7 @@ mkdir -p "$profile/daily"
 python3 devices/xiaomi-mi-10/experimental/native-usb/tools/build-hardware-profile.py \
   "$UMI_ARCHIVE" "$profile/daily/umi-menu.img" --boot-menu \
   --stock-boot "$profile/daily/stock-boot-backup/boot.img" \
-  --battery-kernel "$profile/battery-kernel/battery-cap9.macho"
+  --battery-kernel "$profile/battery-kernel/standby1.macho"
 ```
 
 The stock Android v2 boot header supplies the original ramdisk and DTBs.
@@ -193,6 +193,41 @@ timer. The last menu frame stays visible while the Android loader checks
 the kernel and initramfs and hands control to Linux. Choosing iOS prepares
 the UFS payload before starting XNU. The first OS frame can therefore appear
 later than the button confirmation.
+
+### Standby kernel in the resident menu, 2026-12-05
+
+The resident menu was rebuilt with the standby, GPU, and memory scaling kernel
+(`battery-kernel/standby1.macho`, commit `32ca205`). Apart from four bytes, it
+differs from the previous resident image only in the iOS kernel and backboardd's
+`libhakios.dylib`:
+
+- the loader's three-byte PE timestamp;
+- the entry stub's image-size field (offset `0x10`) and file-size constant
+  (`0x118`), because the payload grew by 5,712 bytes;
+- the boot epoch.
+
+The stock Linux Image, ramdisk, DTB, header and the rest of the menu loader are
+unchanged.
+
+The sequence was `standby/flash-menu.py` under `out/xiaomi-mi-10/hardware-usb`:
+
+1. In Android, `boot` read back as the earlier `480a7b29…` image, and recovery
+   matched `ff80bd36…`.
+2. Stock fastboot wrote `boot`, the only partition written.
+3. The original Android image was RAM-booted for readback. All 112,357,376
+   bytes matched the new image (SHA-256
+   `e3296e57a40f29f9e7b319b77324f401787ee650506f2bafa8b3821c9e829f62`), and the
+   recovery hash was unchanged.
+
+On a normal reboot the menu reported `menu-ready` at 15.7 s. With Android
+stored, MIUI completed boot at 46.5 s with `umi_menu_entry=android`, and
+`qseecomd` registered the RPMB listener 8192. When the owner chose iOS on the
+menu, the paired iOS device returned, and its syslog showed the new kernel's
+`memory vote` thermal line and the GPU at 305 MHz `by demand`.
+
+The local `daily/umi-menu.img` is this image. The previous resident image is
+kept in `daily/pre-standby1/umi-menu.img`. Writing that file back to `boot`
+from stock fastboot restores the earlier menu.
 
 For stock startup, the original image for this phone is in
 `out/xiaomi-mi-10/hardware-usb/daily/stock-boot-backup/boot.img`.
