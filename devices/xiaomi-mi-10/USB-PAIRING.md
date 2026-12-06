@@ -30,6 +30,13 @@ scaling; the earlier `battery-cap9.macho` lacks them). The builder also rebuilds
 backboardd's `libhakios.dylib` from `overlays/userland/src/inject.c`, which reports
 the display state to the kernel.
 
+Since 2026-12-06 the builder also compiles `overlays/userland/src/umi_fileprovider.c`
+into `lib/umi-fileprovider.dylib` and injects it into `fileproviderd` and the
+Local Storage extension, so "On My iPhone" works on the HFS `/private/var`
+(see the device README, 系统文件选择器). The daily image and the boot-menu image
+on the phone's boot partition were rebuilt with it; the previous pair is kept in
+`$profile/daily/pre-fileprovider/`.
+
 `UMI_ARCHIVE` is the directory containing the pinned UMI build inputs. The
 daily build uses the existing file-picker indices and omits the one-time
 migration. The earlier index-maintenance boot kept USB with the loader for

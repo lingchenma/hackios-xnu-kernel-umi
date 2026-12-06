@@ -125,7 +125,7 @@ The previous UMI kernel and userland history is retained by the integration merg
 
 ## 系统文件选择器 · 2026-11-29
 
-**日常 iOS 已能打开文件选择器。「在我的 iPhone 上」已在隔离测试中可浏览、新建文件夹和存储照片（12 月 6 日，日常镜像尚未加入，见本节末尾）。** 实机隔离日志已确认，首次解锁后，`fileproviderd` 加载用户的 File Provider 资料库时，因日常数据卷为 HFS 而跳过该卷。此前在原有 HFS 数据卷上，先将两份旧索引备份到 Mac。迁移后，手机保留的两份原件与 Mac 备份的 SHA-256 逐一匹配。iOS 重新生成了 `SystemDataOnly` 和普通索引，两份文件的 inode 均已改变。用户解锁后再次点开「Install IPA File」，「浏览」页面正常打开。
+**日常 iOS 已能打开文件选择器。「在我的 iPhone 上」已在隔离测试中可浏览、新建文件夹和存储照片，修复已加入日常镜像并刷入手机（12 月 6 日，见本节末尾）。** 实机隔离日志已确认，首次解锁后，`fileproviderd` 加载用户的 File Provider 资料库时，因日常数据卷为 HFS 而跳过该卷。此前在原有 HFS 数据卷上，先将两份旧索引备份到 Mac。迁移后，手机保留的两份原件与 Mac 备份的 SHA-256 逐一匹配。iOS 重新生成了 `SystemDataOnly` 和普通索引，两份文件的 inode 均已改变。用户解锁后再次点开「Install IPA File」，「浏览」页面正常打开。
 
 2026-11-29 原生 USB 接管后的实机截图显示，「浏览」只列出标签，缺少「位置」和「在我的 iPhone 上」。Mac 已从普通 AFC 的 `/Downloads` 回读一个 7,901 字节的测试 IPA，并与原文件逐字节比对通过。AFC 的媒体目录和文件选择器是两个不同的访问入口。手机 UFS 系统镜像包含 `fileproviderd`、本地存储扩展和「文件」App 的主程序，实机日志也记录了 `fileproviderd` 进程活动。当前验收尚未覆盖在选择器中选中该 IPA。
 
@@ -191,7 +191,9 @@ Mac 构建的同源 APFS 读取器可以枚举两个卷。主机测试校验了 
 
 **`fileproviderd` 崩溃已修复。** 本地存储开始工作后，`fileproviderd` 每 5–15 秒以 SIGBUS 退出并由 launchd 重启。加上信号处理器后退出信号变为 SIGILL，说明故障线程的栈已耗尽，内核无法投递信号。改用任务级 Mach 异常端口，由独立线程读取故障线程的寄存器和帧链：九次崩溃的回溯都是本库 `umi_fcntl` 调用自身（栈深超过 200 层，故障地址紧贴栈底）。原因是该库通过 `dlsym("fcntl")` 取「原函数」，而 dyld 对被 interpose 的符号返回本库的包装函数；本地存储启用后，`fileproviderd` 才开始经过这个包装调用 `fcntl`。修正后删除只用于记录的 `fcntl`/`ioctl` 包装，`ffsctl`、`fsctl` 改为调用逐字核对过的 `libsystem_kernel` 系统调用桩（`0x1c1857f88`、`0x1c185b760`）。dyld 已对缓存的 GOT 槽应用 interpose，原先的 GOT 改写一并删除。15:42 的写时复制隔离启动中，`fileproviderd` 在约 6 分钟内没有崩溃，全程为同一进程。用户新建了文件夹 `yyy`，并从照片把 `IMG_0005.PNG` 存入其中。剩下的两条 `-1005` 来自未登录的 iCloud Drive（`clouddocs/root`），与本地存储无关。
 
-**仍待解决。** `fpfs_pkg_enable_dirstat`（`0x80084a02`）和 `fpfs_pkg_dirstat`（`0xc0284a20`）在 HFS 上得到 `ENOTSUP`，扩展对 `.ipa` 等条目仍记一条 `[45: Operation not supported]`，未影响浏览和写入。确认无崩溃后再加入日常镜像，并验收「Install IPA File」能选择下载项中的测试 IPA。日常镜像目前未包含此库。诊断库与生成脚本在 [file-provider-storage/trace](experimental/file-provider-storage/trace/)。
+**仍待解决。** `fpfs_pkg_enable_dirstat`（`0x80084a02`）和 `fpfs_pkg_dirstat`（`0xc0284a20`）在 HFS 上得到 `ENOTSUP`，扩展对 `.ipa` 等条目仍记一条 `[45: Operation not supported]`，未影响浏览和写入。仍需在日常系统上验收「Install IPA File」能选择下载项中的测试 IPA。诊断库与生成脚本在 [file-provider-storage/trace](experimental/file-provider-storage/trace/)。
+
+**12 月 6 日，加入日常镜像并刷入。** [build-hardware-profile.py](experimental/native-usb/tools/build-hardware-profile.py) 现编译 `umi_fileprovider.c` 为 `lib/umi-fileprovider.dylib`，并在 `etc/inject.conf` 中注入 `fileproviderd` 与 `LocalStorageFileProvider`。新日常镜像（`310510b8…`）与上一版相比，辅助卷只多出该库和一行注入配置，内核（`standby1.macho`）与其余文件逐字节相同。16:04 从内存启动新镜像，使用手机上真实的 HFS 数据卷，解锁后 `fileproviderd` 接受该卷，首次在真实数据卷上登记本地存储并写入域配置，采集的约 6 分钟日志中没有崩溃，也没有 `-1005`。采集期间未打开「文件」，新建文件夹和存储照片在真实数据卷上尚无日志记录。带启动菜单的镜像（`9ddf561a…`）已写入 boot 分区：刷写前核对 boot 为上一版菜单 `e3296e57…`、recovery 为 `ff80bd36…`；随后以内存启动的原厂安卓回读 112,365,568 字节，与新镜像一致，recovery 未变。经新菜单正常重启，16.8 秒出现菜单，按记住的选择 46.9 秒进入安卓。上一版日常镜像与菜单镜像保存在 `out/xiaomi-mi-10/hardware-usb/daily/pre-fileprovider/`。
 
 修复前，同一入口提示「找不到请求的 app 扩展」。此前 `cap7` 的点按日志记录了 `UIDocumentPickerViewController` 在呈现远程视图时弹出警告。修复前的诊断在手机上读取扩展文件，并以 `mobile` 身份按标识符查询了 5 轮，每轮均得到下表结果。
 

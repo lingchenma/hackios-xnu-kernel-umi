@@ -272,6 +272,20 @@ def make_helper(full, paired, tmp, check_tools, sdk, crash_reports=False, inspec
     inject_line = f'/redwood/{usagetracking} UsageTrackingAgent\n'
     if inject_line not in inject_text:
         inject_conf.write_text(inject_text + inject_line)
+    # "On My iPhone" on the HFS /private/var: Local Storage eligibility, the sync-root query and the
+    # APFS-only file controls (overlays/userland/src/umi_fileprovider.c), injected into fileproviderd and
+    # the Local Storage extension.
+    fileprovider = 'lib/umi-fileprovider.dylib'
+    require(fileprovider not in records, 'archived helper already has umi-fileprovider')
+    subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64-apple-ios16.5',
+                    '-miphoneos-version-min=16.5', '-isysroot', sdk, '-Wall', '-Wextra', '-Werror',
+                    '-O2', '-dynamiclib', '-install_name', '/redwood/' + fileprovider,
+                    sources / 'umi_fileprovider.c', '-o', dest / fileprovider], check=True)
+    records[fileprovider] = (f'100755\t0\t0\t{fileprovider}', dest, stat.S_IFREG | 0o755, [])
+    fileprovider_line = f'/redwood/{fileprovider} fileproviderd LocalStorageFileProvider\n'
+    inject_text = inject_conf.read_text()
+    if fileprovider_line not in inject_text:
+        inject_conf.write_text(inject_text + fileprovider_line)
     dest.with_suffix('.manifest').write_text(''.join(records[k][0] + '\n' for k in sorted(records)))
     image = dest.with_suffix('.apfs')
     subprocess.run([sys.executable, APFS / 'mkapfs.py', '-z', '--plain', 'fw', '--plain', 'sdx55m',
