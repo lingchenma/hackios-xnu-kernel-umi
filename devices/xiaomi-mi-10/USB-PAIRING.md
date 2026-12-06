@@ -22,7 +22,7 @@ profile=out/xiaomi-mi-10/hardware-usb
 mkdir -p "$profile/daily"
 python3 devices/xiaomi-mi-10/experimental/native-usb/tools/build-hardware-profile.py \
   "$UMI_ARCHIVE" "$profile/daily/umi-ios.img" \
-  --battery-kernel "$profile/battery-kernel/standby1.macho"
+  --battery-kernel "$profile/battery-kernel/install-fix.macho"
 ```
 
 Since 2026-12-05 the daily kernel is `standby1.macho` (standby, GPU and memory
@@ -36,6 +36,19 @@ Local Storage extension, so "On My iPhone" works on the HFS `/private/var`
 (see the device README, 系统文件选择器). The daily image and the boot-menu image
 on the phone's boot partition were rebuilt with it; the previous pair is kept in
 `$profile/daily/pre-fileprovider/`.
+
+Since the second 2026-12-06 build the daily kernel is `install-fix.macho`:
+`standby1` plus the APFS driver's per-volume `f_uuid` (only
+`bsd/miscfs/apfs` was rebuilt). The builder also compiles
+`overlays/userland/src/umi_installcoordination.c` into
+`lib/umi-installcoordination.dylib`, injected into `installcoordinationd`,
+`installd` and `com.apple.MobileInstallationHelperService`, which accepts the
+data-protection class requests that HFS `/private/var` answers with `ENOTSUP`;
+`systemgroup-repair` additionally fixes the owners of `lsd.iconscache`,
+`installationhelperlogs`, `/private/var/db/lsd` and `/private/var/installd`.
+The daily image (`04fb9bd3…`) and the boot-menu image on the boot partition
+(`0bb824a6…`) were rebuilt with them; the previous pair is kept in
+`$profile/daily/pre-install-fix/`.
 
 `UMI_ARCHIVE` is the directory containing the pinned UMI build inputs. The
 daily build uses the existing file-picker indices and omits the one-time

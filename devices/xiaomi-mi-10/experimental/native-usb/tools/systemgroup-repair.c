@@ -22,7 +22,9 @@ struct group_owner_rule {
 
 static const struct group_owner_rule owner_rules[] = {
 	{ "systemgroup.com.apple.osanalytics", 263, 263 },
+	{ "systemgroup.com.apple.lsd.iconscache", 276, 276 },
 	{ "systemgroup.com.apple.iconservices", 276, 276 },
+	{ "systemgroup.com.apple.mobile.installationhelperlogs", 33, 33 },
 	{ "systemgroup.com.apple.mobilegestaltcache", 0, 0 },
 	{ "systemgroup.com.apple.installcoordinationd", 501, 501 },
 	{ "systemgroup.com.apple.AssetCacheLocatorService", 501, 501 },
@@ -47,7 +49,8 @@ buffer_contains(const char *haystack, size_t len, const char *needle)
 }
 
 static bool
-detect_container_owner(int dirfd, const char *dirname, uid_t *uid_out, gid_t *gid_out, bool *known_out)
+detect_container_owner(int dirfd, const char *dirname, uid_t *uid_out, gid_t *gid_out,
+    bool *known_out)
 {
 	*uid_out = 501;
 	*gid_out = 501;
@@ -185,68 +188,91 @@ ensure_traversable_root(const char *path)
 	close(fd);
 }
 
+static void
+repair_optional_dir(const char *path, uid_t target_uid, gid_t target_gid, bool force_owner)
+{
+	int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0) {
+		return;
+	}
+	unsigned dirs_fixed = 0, files_fixed = 0;
+	repair_tree(fd, target_uid, target_gid, force_owner, 0, &dirs_fixed, &files_fixed);
+	if (dirs_fixed != 0 || files_fixed != 0) {
+		fprintf(stderr, "UMI SystemGroup: repaired %s -> %u:%u (dirs=%u files=%u)\n",
+		    path, (unsigned)target_uid, (unsigned)target_gid, dirs_fixed, files_fixed);
+	}
+	close(fd);
+}
+
 int
 main(void)
 {
 	ensure_traversable_root("/private/var/containers");
 	ensure_traversable_root("/private/var/containers/Shared");
+	ensure_traversable_root("/private/var/containers/Data");
+	ensure_traversable_root("/private/var/db");
 
+	repair_optional_dir("/private/var/db/lsd", 501, 501, true);
+	repair_optional_dir("/private/var/db/PlugInKit-Annotations", 0, 0, false);
+	repair_optional_dir("/private/var/installd", 33, 33, true);
+	repair_optional_dir("/private/var/containers/Data/System", 0, 0, false);
+
+	unsigned containers = 0, dirs_fixed = 0, files_fixed = 0;
 	const char *sg_path = "/private/var/containers/Shared/SystemGroup";
 	int sg_fd = open(sg_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 	if (sg_fd < 0) {
 		fprintf(stderr, "UMI SystemGroup: %s unavailable errno=%d\n", sg_path, errno);
-		return 0;
-	}
-	struct stat sg_st;
-	if (fstat(sg_fd, &sg_st) == 0) {
-		if (sg_st.st_uid == UNKNOWN_ID || sg_st.st_gid == (gid_t)UNKNOWN_ID) {
-			(void)fchown(sg_fd, 0, 0);
+	} else {
+		struct stat sg_st;
+		if (fstat(sg_fd, &sg_st) == 0) {
+			if (sg_st.st_uid == UNKNOWN_ID || sg_st.st_gid == (gid_t)UNKNOWN_ID) {
+				(void)fchown(sg_fd, 0, 0);
+			}
+			if ((sg_st.st_mode & 0755) != 0755) {
+				(void)fchmod(sg_fd, (sg_st.st_mode & 07777) | 0755);
+			}
 		}
-		if ((sg_st.st_mode & 0755) != 0755) {
-			(void)fchmod(sg_fd, (sg_st.st_mode & 07777) | 0755);
-		}
-	}
 
-	DIR *dir = fdopendir(sg_fd);
-	if (!dir) {
-		close(sg_fd);
-		return 1;
-	}
+		DIR *dir = fdopendir(sg_fd);
+		if (!dir) {
+			close(sg_fd);
+			return 1;
+		}
 
-	unsigned containers = 0, dirs_fixed = 0, files_fixed = 0;
-	struct dirent *ent;
-	while ((ent = readdir(dir)) != NULL) {
-		if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
-			continue;
+		struct dirent *ent;
+		while ((ent = readdir(dir)) != NULL) {
+			if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+				continue;
+			}
+			struct stat st;
+			if (fstatat(sg_fd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || S_ISLNK(st.st_mode) ||
+			    !S_ISDIR(st.st_mode)) {
+				continue;
+			}
+			if ((st.st_mode & 0700) != 0700) {
+				(void)fchmodat(sg_fd, ent->d_name, (st.st_mode & 07777) | 0755, AT_SYMLINK_NOFOLLOW);
+			}
+			int cfd = openat(sg_fd, ent->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+			if (cfd < 0) {
+				continue;
+			}
+			containers++;
+			uid_t target_uid = 501;
+			gid_t target_gid = 501;
+			bool known = false;
+			(void)detect_container_owner(cfd, ent->d_name, &target_uid, &target_gid, &known);
+			unsigned d_before = dirs_fixed, f_before = files_fixed;
+			repair_tree(cfd, target_uid, target_gid, known, 0, &dirs_fixed, &files_fixed);
+			if (dirs_fixed != d_before || files_fixed != f_before) {
+				fprintf(stderr, "UMI SystemGroup: repaired %s -> %u:%u (dirs=%u files=%u)\n",
+				    ent->d_name, (unsigned)target_uid, (unsigned)target_gid,
+				    dirs_fixed - d_before, files_fixed - f_before);
+			}
+			close(cfd);
 		}
-		struct stat st;
-		if (fstatat(sg_fd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || S_ISLNK(st.st_mode) ||
-		    !S_ISDIR(st.st_mode)) {
-			continue;
-		}
-		if ((st.st_mode & 0700) != 0700) {
-			(void)fchmodat(sg_fd, ent->d_name, (st.st_mode & 07777) | 0755, AT_SYMLINK_NOFOLLOW);
-		}
-		int cfd = openat(sg_fd, ent->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-		if (cfd < 0) {
-			continue;
-		}
-		containers++;
-		uid_t target_uid = 501;
-		gid_t target_gid = 501;
-		bool known = false;
-		(void)detect_container_owner(cfd, ent->d_name, &target_uid, &target_gid, &known);
-		unsigned d_before = dirs_fixed, f_before = files_fixed;
-		repair_tree(cfd, target_uid, target_gid, known, 0, &dirs_fixed, &files_fixed);
-		if (dirs_fixed != d_before || files_fixed != f_before) {
-			fprintf(stderr, "UMI SystemGroup: repaired %s -> %u:%u (dirs=%u files=%u)\n",
-			    ent->d_name, (unsigned)target_uid, (unsigned)target_gid,
-			    dirs_fixed - d_before, files_fixed - f_before);
-		}
-		close(cfd);
+		closedir(dir);
 	}
 	fprintf(stderr, "UMI SystemGroup: checked=%u dirs_fixed=%u files_fixed=%u\n",
 	    containers, dirs_fixed, files_fixed);
-	closedir(dir);
 	return 0;
 }

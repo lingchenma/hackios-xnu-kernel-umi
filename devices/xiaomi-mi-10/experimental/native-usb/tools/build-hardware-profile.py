@@ -238,6 +238,12 @@ def make_helper(full, paired, tmp, check_tools, sdk, crash_reports=False, inspec
                     '-install_name', '/redwood/' + usagetracking,
                     sources / 'umi_usagetracking.m', '-o', dest / usagetracking], check=True)
     records[usagetracking] = (f'100755\t0\t0\t{usagetracking}', dest, stat.S_IFREG | 0o755, [])
+    installcoord = 'lib/umi-installcoordination.dylib'
+    subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64-apple-ios16.5',
+                    '-miphoneos-version-min=16.5', '-isysroot', sdk, '-Wall', '-Wextra', '-Werror',
+                    '-O2', '-dynamiclib', '-install_name', '/redwood/' + installcoord,
+                    sources / 'umi_installcoordination.c', '-o', dest / installcoord], check=True)
+    records[installcoord] = (f'100755\t0\t0\t{installcoord}', dest, stat.S_IFREG | 0o755, [])
     passcode_ui = 'bin/umi-passcode-ui'
     require(passcode_ui in records, 'missing archived umi-passcode-ui')
     subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-arch', 'arm64',
@@ -269,9 +275,12 @@ def make_helper(full, paired, tmp, check_tools, sdk, crash_reports=False, inspec
                     '-o', dest / commcenter_boot], check=True)
     inject_conf = dest / 'etc/inject.conf'
     inject_text = inject_conf.read_text()
-    inject_line = f'/redwood/{usagetracking} UsageTrackingAgent\n'
-    if inject_line not in inject_text:
-        inject_conf.write_text(inject_text + inject_line)
+    for line in (f'/redwood/{usagetracking} UsageTrackingAgent\n',
+                 f'/redwood/{installcoord} installcoordinationd installd '
+                 'com.apple.MobileInstallationHelperService\n'):
+        if line not in inject_text:
+            inject_text += line
+    inject_conf.write_text(inject_text)
     # "On My iPhone" on the HFS /private/var: Local Storage eligibility, the sync-root query and the
     # APFS-only file controls (overlays/userland/src/umi_fileprovider.c), injected into fileproviderd and
     # the Local Storage extension.
