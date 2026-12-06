@@ -125,9 +125,71 @@ The previous UMI kernel and userland history is retained by the integration merg
 
 ## 系统文件选择器 · 2026-11-29
 
-**日常 iOS 已能打开系统文件选择器，本地位置仍待修复。** 在原有 HFS 数据卷上，先将两份旧索引备份到 Mac。迁移后，手机保留的两份原件与 Mac 备份的 SHA-256 逐一匹配。iOS 重新生成了 `SystemDataOnly` 和普通索引，两份文件的 inode 均已改变。用户解锁后再次点开「Install IPA File」，「浏览」页面正常打开。
+**日常 iOS 已能打开文件选择器。「在我的 iPhone 上」的两个根因已在隔离测试中修复（12 月 6 日，日常镜像尚未加入，`fileproviderd` 崩溃待查，见本节末尾）。** 实机隔离日志已确认，首次解锁后，`fileproviderd` 加载用户的 File Provider 资料库时，因日常数据卷为 HFS 而跳过该卷。此前在原有 HFS 数据卷上，先将两份旧索引备份到 Mac。迁移后，手机保留的两份原件与 Mac 备份的 SHA-256 逐一匹配。iOS 重新生成了 `SystemDataOnly` 和普通索引，两份文件的 inode 均已改变。用户解锁后再次点开「Install IPA File」，「浏览」页面正常打开。
 
 2026-11-29 原生 USB 接管后的实机截图显示，「浏览」只列出标签，缺少「位置」和「在我的 iPhone 上」。Mac 已从普通 AFC 的 `/Downloads` 回读一个 7,901 字节的测试 IPA，并与原文件逐字节比对通过。AFC 的媒体目录和文件选择器是两个不同的访问入口。手机 UFS 系统镜像包含 `fileproviderd`、本地存储扩展和「文件」App 的主程序，实机日志也记录了 `fileproviderd` 进程活动。当前验收尚未覆盖在选择器中选中该 IPA。
+
+用户在「编辑」中打开该位置后，点「完成」位置再次消失。同期 DocumentManagerCore 报告 `storageURLs is empty`。离线只读核对容器元数据后，确认 `group.com.apple.FileProvider.LocalStorage` 已存在，其下缺少 `File Provider Storage`。一次性工具以 `mobile` 身份补建了该目录和 `Downloads`，将同一测试 IPA 复制过去并完整读回。用户复测仍只有标签。因此补目录尚未修复位置列表，此工具未加入日常镜像。
+
+系统自带的「文件 → 浏览」也缺少本地位置。用同一份日常数据作只读底本，在内存副本中让 `launchd` 以 `mobile` 身份运行原厂 `fileproviderctl`。五轮检查（包括解锁并打开「文件」后）均能读到下载目录中的测试 IPA。`listproviders` 均列出 `com.apple.FileProvider.LocalStorage`，但 `domain list` 均显示 `Local Storage (disabled)`。20F66 扩展的 `Info.plist` 声明默认启用。先前从 `/etc/rc` 启动的查询收到了 XPC 错误 141，未得到服务端状态。本地位置为什么保持停用、启用后能否枚举下载项，仍需验证。
+
+日常卷的 `Library/Application Support/FileProvider` 中已有迁移完成标记，仅照片提供程序保存了 `Domains.plist`。两次隔离对照分别复测了迁移和启用状态。移开标记后，系统重新生成标记，本地位置仍停用。另一次仅为本地默认位置创建状态文件，`mobile` 实际读回 `Enabled = true`，服务仍报告停用。原厂工具枚举本地根目录返回 `NSFileProviderErrorDomain -2001`（找不到提供程序）。这两种改动只用于内存副本。
+
+从日常卷只读提取了用户先前操作时的日志。按同一次启动、进程号和错误顺序与 USB 日志核对，选择器的 6 次 `Failed to set the provider` 后均出现 `storageURLs is empty`。系统「文件」进入前台时也出现这两条错误。隔离启动后，原厂工具列出 8 个扩展，本地扩展登记了 1 个存储地址，指向含测试 IPA 的共享容器。现有两份 LaunchServices 索引均已收录该扩展。
+
+在内存副本上，把列表给出的提供程序标识传给原厂 `fileproviderctl domain connect`，命令返回 `NSPOSIXErrorDomain 22`，指出位置标识为 `(null)`。随后枚举仍返回 `-2001`。
+
+**开关为何恢复为关闭。** 在内存副本上单独启用 `com.apple.FileProvider` 的调试日志，并从已配对的 USB 会话读取归档。服务记录首次解锁，紧接着在 `Loading home libraries` 阶段记录 `Non-eligible device /dev/ufs_data [50331650]: non-apfs`，跳过这个卷。对测试 IPA 调用 `statfs` 得到 `hfs`、挂载点 `/private/var`、本地可写。服务随后把本地位置返回给原生「文件」，状态为 `disabled`，根 URL 和数据库 URL 均为空。21:34:58 和 21:36:31 的两次启用请求都通过了服务的访问检查，均返回 `NSCocoaErrorDomain 4`（文件不存在）。
+
+**下一步与验收。** 当前端口把 APFS 挂载为只读，申请升级为可写时返回 `EROFS`。在 Mac 的一次性 APFS 镜像上核对了底层写入工具。在已有文件长度内改写后，重新打开读回和独立 `apfsck` 均通过。对文件尾追加、越界写、空文件、目录与压缩文件的 5 项拒绝写入检查也均通过。要验证可写 APFS 方案，需要先在隔离测试卷上通过建目录、写文件、原子重命名及重新挂载读回，再确认服务能在用户目录所属卷建立资料库。最终以系统「文件」和「Install IPA File」都能进入「在我的 iPhone 上 → 下载项」、重开后仍可选中测试 IPA 为准。此次调试配置和候选状态文件均未用于日常数据卷。[APFS 挂载实现](../../xnu/files/bsd/miscfs/apfs/apfs_vfsops.c)
+
+**现有系统镜像的挂载能力。** 从日常 `system.apfs` 读回了 `mount_lifs`、`lifs.kext` 的可执行文件与清单、APFS 探测与挂载工具，以及 File Provider 功能配置。这 6 个文件均与 20F66 提取件逐字节一致。在使用日常内核的实机内存副本上，苹果的 `livefiles_apfs.dylib` 可以加载。对独立测试镜像和临时目录运行原厂 `mount_lifs` 时，系统返回 `Operation not supported by device`，工具退出码为 71，未建立挂载。同期 `statfs` 显示系统根为只读 APFS，`/private/var/mobile` 为可写 HFS。恢复上述系统文件无法改变这台手机的挂载结果，本地位置仍待实机验收。
+
+**2026-11-29，独立 APFS 卷实机读写通过。** 在小米 10 上，iOS 16.5 自带的 `livefiles_apfs` 打开了独立的 8 MiB APFS 镜像，创建了 `Downloads`，写入临时文件、同步并重命名。卸载并关闭镜像后，再次打开并挂载，读回内容一致，旧文件名已消失。第二轮写入实际的 `UMI-FilePicker-Test.ipa`。将手机写出的完整镜像读回 Mac，`apfsck -cw` 通过，独立读取器取出的 IPA 为 7,901 字节，与原包逐字节相同。测试卷及其写入均位于隔离环境。[手机端 APFS 读写测试](experimental/file-provider-storage/test-userfs.c) · [测试卷生成和 Mac 对照](experimental/file-provider-storage/make-test-volume.py)
+
+**系统挂载与「文件」验收。** 同一份 APFS 在日常内核上通过 `mount(2)` 挂载后为只读，种子文件可读，第一次建目录即返回 `EROFS`。隔离版加入原版 LIFS 组件后，实机可以查到 IOKit 服务和 VFS 注册。把普通镜像文件路径直接交给 `mount_lifs` 时，挂载返回 `EIO`。另一项实机对照把手机写出的 APFS 只读挂到本地文件提供程序的 `File Provider Storage` 目录，普通 `mobile` 用户经系统路径读到了同一份 IPA，SHA-256 为 `0ff448a6535c54b54dbe6ab0342040f01248a460da2a6f2d17cce43ca931bc2e`。此时用户主目录 `/var/mobile` 仍在 HFS 上。隔离版连续八次查询都显示 `Local Storage (disabled)`，用户解锁后实测「文件 → 浏览」仍只有标签。日常数据卷尚未迁移。[系统挂载测试](experimental/file-provider-storage/test-volume.c)
+
+早期使用日常内核测试时，原厂磁盘镜像工具 `hdik` 返回 `kIOReturnNoDevice`。隔离版通过系统 UserFS 服务登记普通镜像时得到 `NSCocoaErrorDomain 4097` 和零个卷。用于注册的三个原厂服务清单都在启动镜像中，与原件相比仅调整了标准错误日志路径。随后在隔离内核中补入了磁盘镜像驱动，实测结果如下。
+
+磁盘镜像驱动的兼容性检查定位到 `IOStorageFamily` 用到的三个缺失接口，分别为 `IOService::_Dispatch`、`Start_Invoke` 和 `Stop_Invoke`。在单独的内核源码副本上，用本机 Xcode 的 `iig` 生成实现并编译，因生成代码引用了 XNU 8796 的 `IORPC` 中不存在的 `kernelContent` 字段而失败。随后从苹果下载 Xcode 14.3.1（14E300c），经系统验签后，在独立源码副本上用其中的 iig（DriverKit-256.100.5）重新生成了 17 组接口。编译和磁盘镜像驱动链接均通过。实机从内存启动到原生锁屏，原厂 hdik 发布了新的 /dev/disk0，8 MiB 大小和整盘 SHA-256 都与测试镜像相符。挂载阶段，Disk Arbitration 服务被按需启动，测试程序重试仍未取得会话。原厂 mount_apfs 对这个整盘节点返回退出码 66（找不到文件或目录）。随后改用这个已验证的 BSD 设备名向 UserFS 查询，锁屏时返回 0 个卷和 NSCocoaErrorDomain 4097。另一次内存启动带入了原厂 APFS 内核驱动及其原始依赖。corecrypto 记录上电自检通过，随后在 Image4 验证器初始化时内核报告 “failed to get crypto algorithm: 2”，没有进入文件系统测试。上述两种结果均未达到手机可写挂载或界面验收条件。
+
+11 月 30 日的隔离测试中，原探针的 14 轮查询均发生在锁屏状态，探针于 01:36 退出。09:13 的实机日志记录屏幕已解锁，系统「文件」进入过前台；用户确认本地位置仍未出现。两段日志之间没有解锁后的 UserFS 查询，不能将锁屏时的 4097 归因于这次打开「文件」。下一版探针改为等待真实的锁屏状态通知，解锁后分别检查测试盘和普通用户的 File Provider 位置。Mac 已验证从锁定到解锁、启动时已经解锁两种情况。此次镜像把此前的 8 MiB APFS 容器原样放入 10 MiB 的 GUID 分区表测试盘。经校验 653 个辅助卷条目后，从内存启动手机。iOS 发布了整盘 /dev/disk0 和分区 /dev/disk0s1，两者的容量和 SHA-256 分别与对应的测试文件一致。22:34，普通用户和磁盘测试进程都收到了从锁定到解锁的状态通知。查询同一测试分区时，UserFS 在解锁前后均返回 0 个卷和 NSCocoaErrorDomain 4097。解锁后，普通用户测得主目录仍位于 /dev/ufs_data 上的可写 HFS，原厂 fileproviderctl 明确列出 Local Storage (disabled)。原厂 mount_apfs 对测试分区返回退出码 66。解锁没有改变本地位置的启用状态。
+
+**隔离卷复测与容量。** 用仓库内的 `test-userfs.c` 重新构建测试程序，以 `mobile` 身份在小米 10 上执行，日志记录 `APFS test PASS (0)`。Mac 用原生 APFS 驱动挂载手机写出镜像的副本，也通过了 IPA 校验、写入、同步、重命名和重新挂载读回。在另一次隔离启动中，以 `mobile` 身份只统计主目录的文件元数据，得到 6,322 个普通文件条目和 7,492 个目录，按条目合计约 404 MiB 已分配空间，其中 369 个文件条目有多个硬链接。8 MiB 镜像适合单文件验证。已在 Mac 生成 1 GiB 的独立 APFS 镜像，并从只读挂载点逐字节核对标记文件和下载项 IPA。该镜像尚未在手机上承载主目录。
+
+在 Mac 上，把手机写出的 8 MiB 镜像复制到临时目录并附加。一个镜像同时出现了原始磁盘、APFS 容器和卷三个设备节点。隔离测试程序现在先核对新出现的整盘大小和 SHA-256，再按卷 UUID 找到 UMIFilesTest。Mac 的 Disk Arbitration 将它挂为本地可写 APFS，测试程序校验了下载项中的 IPA，写入并同步标记文件，重命名、卸载、再次挂载后读回成功。这项对照只验证了 Mac 上的挂载流程。
+
+**11 月 30 日，实机能识别测试分区，仍未发布 APFS 卷。** 从隔离 iOS 正常接入带 GPT 的测试镜像后，磁盘服务收到了 `/dev/disk0` 和 `/dev/disk0s1`，两者的容量和 SHA-256 均与输入一致。手机上的 `fsck_apfs -n` 认出了含有测试 IPA 的 `UMIFilesTest`，卷和容器均通过只读校验。原厂磁盘服务随即记录对分区的 APFS 探测失败。接入后第 0、5、20 和 45 秒，IOKit 都只列出整盘与 GPT 分区，没有出现 APFS 卷节点或测试卷的挂载点。
+
+**同版本格式对照。** 在同一台手机的隔离环境，用 iOS 16.5 自带的 `newfs_apfs`（2142.122.2）在新建的 8 MiB 临时文件内创建 `UMIFilesNative`，工具退出码为 0。把这个容器放入相同布局的 GPT 镜像并重新接入。手机上的 `fsck_apfs -n` 再次确认卷和容器完好，磁盘服务仍在同一分区的 APFS 探测阶段失败。旧镜像和本机新建的镜像复现了相同的探测失败。两次测试的写入均在内存副本中。
+
+**直接挂载分区。** 在另一轮内存启动中，校验了含测试 IPA 的整盘与分区哈希，把真实的 `/dev/disk0s1` 交给原厂 `mount_lifs`，并对目标目录调用 `statfs`。工具报告 `Input/output error`，退出码 71，目标目录仍属于 HFS。当前内核自带的 APFS 实现会给挂载设置 `MNT_RDONLY`，其 vnode 操作表也缺少写文件、创建目录和重命名。[挂载标志](../../xnu/files/bsd/miscfs/apfs/apfs_vfsops.c) · [vnode 操作](../../xnu/files/bsd/miscfs/apfs/apfs_vnops.c)
+
+**同一容器的卷标识已修正并实机验证。** 应用通过 `getattrlist(ATTR_VOL_UUID)` 查询挂载卷时，移植驱动原先返回容器的 `nx_uuid`。现从选中卷的超级块读取 `apfs_vol_uuid`。镜像生成器也按每 512 MiB 向上取整的规则预留卷槽，避免小测试容器写入第二个卷后，内核只能枚举第一个。对同一份双卷镜像做了两次内存启动，使用相同的磁盘驱动和辅助卷。旧内核对两个卷均返回容器 ID `FCA8041E…`。修复版分别返回 `BDC77CDE…`、`1E4C97D6…`，两个结果均与磁盘卷超级块逐字节一致。包含测试 IPA 的镜像逻辑大小为 512 MiB 加一个 4 KiB 块，原厂 `hdik` 从只读辅助卷接入成功。[实机卷标识测试](experimental/file-provider-storage/test-volume-uuid.c) · [镜像卷数回归测试](../../tools/apfs/test_volume_count.py) · [Apple File System Reference，第 32 页](https://developer.apple.com/support/downloads/Apple-File-System-Reference.pdf#page=32)
+
+Mac 构建的同源 APFS 读取器可以枚举两个卷。主机测试校验了 119 个字段偏移、19 个结构体大小，以及 Python 和 C 读取器各 9 个稀疏读取用例。现有写入、拒绝写入和断电回归共 78 项通过，另对本机两份已生成镜像的副本运行了检查，2 项通过。主机使用 macOS 版校验器，测试存储镜像使用工具自带的 `--dense` 选项。原厂 `rootfs.dmg` 和 `flashboot.apfs` 两项缺少本地镜像，未执行。
+
+**UserFS 查询返回 4097 的原因。** 在隔离启动中让原厂服务输出自身日志。普通用户（UID 501）和测试进程（UID 0）都能查到 `com.apple.filesystems.localLiveFiles` 的 Mach 端口。原厂 `userfsd` 报告外接卷服务已就绪，随后针对测试进程 PID 明确记录拒绝连接，客户端在同一笔请求得到 4097。此次请求尚未返回卷列表；早先用这个探针得到的零条结果不能用于判断盘内是否有卷。原厂磁盘服务自身对测试分区的探测失败则是独立观测。修复版上，普通用户的主目录仍在 HFS 上，`fileproviderctl domain list` 仍列出 `Local Storage (disabled)`。临时服务日志配置仅用于内存测试。
+
+**12 月 1 日，修复自制 APFS 镜像在苹果驱动上的挂载失败。** 镜像原先能通过 `fsck_apfs -n` 和 `apfsck -cw`，Mac 的 APFS 驱动在加载空间管理器时却报告 `spaceman_sanity_check`。对照苹果 `newfs_apfs` 生成的同容量镜像，发现第二存储设备即使为空，地址表的起始偏移仍指向主设备地址表的末尾。生成器以前把它留为 0。只修正该字段并重算校验和后，同一份卷可由 Mac 原生驱动读写挂载，创建、同步、重命名、卸载并重新挂载读回均通过。[镜像生成器](../../tools/apfs/mkapfs.py) · [原生挂载回归](../../tools/apfs/write-tests.py)
+
+小米 10 的隔离 iOS 用同一内核、同一个普通用户（UID 501）和同一份测试 IPA，对比了两个 8 MiB 测试卷。旧格式在原厂 `livefiles_apfs` 打开卷时返回错误 2。修正偏移后，该引擎成功创建 `Downloads`、写入并同步 7,901 字节的测试 IPA、重命名，关闭并重新打开镜像后逐字节一致。两份镜像只在上述字段和对应校验和上有差别。[实机读写程序](experimental/file-provider-storage/test-userfs.c)
+
+一次性镜像的事务工具现支持在单叶目录树中建目录、跨目录移动单硬链接文件，并在释放队列中保留上一检查点依赖的块。主机在重命名的 17 个写入边界模拟中断，又连续提交 20 次并逐次恢复上一检查点。小米 10 另做了系统只读挂载对照，普通用户在中断镜像中只找到原名 `sample.tmp`，在完成镜像中只找到 `Downloads/UMI-FilePicker-Test.ipa`，两份文件的 SHA-256 均与原包一致。[事务工具](../../tools/apfs/txn-probe.py) · [APFS 空间管理器格式](https://developer.apple.com/support/downloads/Apple-File-System-Reference.pdf#page=160)
+
+**12 月 1 日，隔离挂载点通过已有文件的写入测试。** 首版把匿名测试镜像接入 APFS 驱动后，调用方申请了读写挂载，实机的 `statfs` 却仍报告只读。XNU 注册 APFS 时设置了 `MNT_RDONLY`，初次挂载的读写请求会另记为 `MNTK_WANTRDWR`。隔离内核现只对经过检查的匿名普通文件处理该请求。实机上，UID 501 通过挂载路径用一次 `write` 覆盖了已有的 7,901 字节文件，随后跨 4 KiB 边界改写、还原并执行 `fsync`。关闭重开和卸载后只读重挂均逐字节比对通过，SHA-256 均为 `0ff448a6535c54b54dbe6ab0342040f01248a460da2a6f2d17cce43ca931bc2e`。越界写、打开其他用户的私有文件进行写入、只读重挂后申请读写，分别返回 `EFBIG`、`EACCES`、`EROFS`。内核补丁仅用于临时启动镜像。[隔离内核补丁](experimental/file-provider-storage/isolated-image-write.patch) · [实机 POSIX 测试](experimental/file-provider-storage/test-mounted-write.c)
+
+主机事务工具增加 `--create-file`，可在小型测试卷的同一个检查点分配文件数据块、登记物理块的所有者、创建 inode 和目录记录。空间不足或目标已存在时，原镜像逐字节保持一致。创建非空文件的 19 个中断位置均经独立校验，恢复时文件要么尚未出现，要么内容完整。Mac 原生 APFS 和小米 10 内核均读到了这种事务创建的文件。小米 10 对它也通过了上面的覆盖写和重挂测试。另在只读测试盘对原厂 `apfs_userfs.util` 做了对照，以 BSD 名称、块设备描述符和原始设备描述符分别探测同一分区，三者均返回 `FSUR_UNRECOGNIZED`。[事务实现](../../tools/apfs/txn-probe.py) · [断电与原生挂载回归](../../tools/apfs/write-tests.py)
+
+**实机验收仍未通过。** 在可写挂载的 `Downloads` 中，目录所有者 UID 501 调用 `mkdir`、`open(O_CREAT)`、`rename` 均返回 `EROFS`（30）。现有内核写入路径只更新已有文件的连续数据块，创建、增长、重命名需要通过内核提交目录树及空间管理器事务。主机事务工具目前限于单叶树和单个分配区，尚不能用于约 404 MiB 的完整用户主目录。待这些操作能通过系统挂载点完成并经重挂验证后，再在隔离用户主目录复测「文件」重开后仍显示「在我的 iPhone 上」，以及巨魔「Install IPA File」能选择下载项里的测试 IPA。日常镜像维持已验证版本。
+
+**12 月 5 日，绕过 HFS 资格检查后「在我的 iPhone 上」已出现，但仍不可写。** 反汇编 20F66 的 `FileProviderDaemon`，资格函数（未滑动地址 `0x1c3c89a40`）读取 `struct statfs`：依次拒绝只读卷、非本地卷，再用 `strcasecmp("apfs", f_fstypename)` 判定，只有这一项挡住了 `/dev/ufs_data`。新增 [umi_fileprovider.c](overlays/userland/src/umi_fileprovider.c)，经 `inject.conf` 注入 `fileproviderd` 和 `LocalStorageFileProvider`。它先核对指令字和 GOT 原值，再改写缓存中 `strcasecmp` 的共享 GOT 槽（`0x1daddcd88`）。只有当调用返回到该检查、参数为 `"apfs"`/`"hfs"` 且挂载点为 `/private/var` 时，才返回相等。写时复制隔离启动（物理盘只读，写入只进内存）中，首次解锁后服务记录接受该卷，`fileproviderctl domain list` 首次列出不带 `(disabled)` 的 `Local Storage`，根目录指向 `<GroupContainers>/…/File Provider Storage`。用户确认「文件 → 浏览」出现「在我的 iPhone 上」，但没有「新建文件夹」，照片「存储到文件」的「存储」为灰色。完整日志显示 `LocalStorageFileProvider` 取根项失败（`itemForItemID` → `FP -1005`），同时多次记录 `[25: Inappropriate ioctl for device]`。扩展唯一的 `ffsctl` 调用为 `_IOR('J', 71, uint64_t)`（APFS 专用），只接受 `EPERM`/`ENOTSUP`。HFS 返回 `ENOTTY` 时该函数直接返回 -1。该库已拦截 `ffsctl`/`fsctl`（APFS `'J'` 命令在 HFS `/private/var` 上的 `ENOTTY` 改报 `ENOTSUP`），并改写缓存中 `ffsctl`/`fsctl`/`fcntl`/`ioctl` 的 GOT 槽，记录 `ENOTTY` 来源。第四轮确认库已载入扩展，但 11 次报错都未经过这四个函数。当时据此推测 25 是 `ioctl(TIOCGWINSZ)` 留下的残留 `errno`，12 月 6 日的追踪否定了这一推测（见下段）。隔离测试脚本在 `out/xiaomi-mi-10/hardware-usb/daily/file-picker-test/fp-hfs-eligibility/`（`build.py`、`repro.py`）。日常镜像未加入此库。另：`darwin-usb-delay` 模式下要在 iOS 启动后约 90 秒内执行 `oem pair-usb`，超时会失去 USB；loader 模式下设备序列号为大写 `EF040A59`，`fastboot -s` 要用 `fastboot devices` 列出的原样序列号。
+
+**12 月 6 日，定位并修复 `-1005`，新建文件夹与存储到文件在隔离测试中可用。** 扩展日志 `[ERROR] %@ %{errno}d` 中的 25 不是调用当时的 C `errno`，而是被抛出的 `NSError`（POSIX 域）的 code。为找出它的来源，隔离镜像给扩展加了诊断库：主程序 160 个文件系统相关导入经 GOT 跳板记录失败调用、路径和 `errno` 变化；`libsystem_kernel` 的 `cerror`/`cerror_nocancel` 被替换，凡以 `ENOTTY` 失败的系统调用都记下调用号和回溯；扩展与 `fileproviderd` 的 `os_log` 参数改为公开。实机结果指向同一链路：扩展对 `File Provider Storage`、`Downloads` 及其中每个条目调用 `fpfs_fgetfileattrs` 均返回 -1。该函数先调 `fpfs_fget_parent_syncroot`，即 `ffsctl(fd, _IOR('J', 74, uint64_t))`（`0x40084a4a`，查询最近的同步根祖先），任何错误都直接失败。HFS 对这个 APFS 专用命令返回 `ENOTTY`（系统调用 245），于是本地存储的所有条目，包括根目录，都以 POSIX 25 失败，扩展报告 `-1005`。此前的拦截没有生效，是因为 `FileProvider.framework` 经分支岛（未滑动 `0x1a25742b8`，`adrp/add/br` 直达 `libsystem_kernel` 的 `ffsctl` 桩 `0x1c1857f88`）调用，不经过 GOT。
+
+[umi_fileprovider.c](overlays/userland/src/umi_fileprovider.c) 现把这个分支岛改指 `umi_ffsctl`。在 HFS `/private/var` 上，同步根的两个查询（`'J'` 74 父级、`'J'` 72 本身）返回 0，即「没有同步根」，与 APFS 上不含同步根的目录树结果相同；其余 `'J'` 命令仍把 `ENOTTY` 改报 `ENOTSUP`。分支岛所在页和 `cerror` 所在页都同时存放其他正在使用的代码（`cerror` 页里还有 `mach_vm_protect` 本身），改页期间不能执行该页代码，所以改写时直接发出 `mach_vm_protect` 陷阱（-14），只用普通写入，刷新指令缓存的函数位于 `libsystem_platform`。第一版诊断库用 `vm_protect` 改写 `cerror` 页，扩展因此在加载后立即 SIGBUS。`dlsym("ffsctl")` 会返回本库被 interpose 的 `umi_ffsctl` 自身，所以转发目标改为逐字核对过的桩地址。14:33 的写时复制隔离启动（物理盘只读）中，扩展对 `0x40084a4a` 得到「无同步根」，不再出现 `-1005`。用户在「在我的 iPhone 上」新建了「未命名文件夹」，并从照片把 `IMG_0004.PNG` 存入该位置。
+
+**仍待解决。** 本地存储正常工作后，`fileproviderd` 每 5–15 秒以 SIGBUS 退出并由 launchd 重启（同一次启动中 5 次）。尚不确定原因是本库的改写，还是此前因 `-1005` 未运行到的代码路径。已给 `fileproviderd` 加入故障处理器，记录 pc、lr、故障地址和回溯，对应的隔离镜像已构建，尚未上机。另外，`fpfs_pkg_enable_dirstat`（`0x80084a02`）和 `fpfs_pkg_dirstat`（`0xc0284a20`）在 HFS 上得到 `ENOTSUP`，扩展对 `.ipa` 等条目仍记一条 `[45: Operation not supported]`，未影响浏览和写入。确认无崩溃后再加入日常镜像，并验收「Install IPA File」能选择下载项中的测试 IPA。日常镜像目前未包含此库。诊断库与生成脚本在 [file-provider-storage/trace](experimental/file-provider-storage/trace/)。
 
 修复前，同一入口提示「找不到请求的 app 扩展」。此前 `cap7` 的点按日志记录了 `UIDocumentPickerViewController` 在呈现远程视图时弹出警告。修复前的诊断在手机上读取扩展文件，并以 `mobile` 身份按标识符查询了 5 轮，每轮均得到下表结果。
 

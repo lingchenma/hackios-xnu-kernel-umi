@@ -1,0 +1,509 @@
+--- a/bsd/miscfs/apfs/apfs.h
++++ b/bsd/miscfs/apfs/apfs.h
+@@ -224,6 +224,9 @@
+ int apfs_mountroot(mount_t mp, vnode_t devvp, vfs_context_t ctx);
+ int apfs_node_vnode(struct apfs_mount *am, uint64_t obj_id, vnode_t dvp,
+     struct componentname *cnp, vnode_t *vpp);
++#define APFS_IMAGE_IO_MAX (128 * 1024)
++int apfs_image_overwrite(struct apfs_mount *am, uint64_t oid, uint64_t off,
++    const void *bytes, size_t len, int ioflag);
+ void apfs_node_detach(struct apfs_node *an);
+ 
+ /* the breakdown of where the time went, straight to the log (apfs_vfsops.c) */
+--- a/bsd/miscfs/apfs/apfs_vfsops.c
++++ b/bsd/miscfs/apfs/apfs_vfsops.c
+@@ -22,6 +22,9 @@
+ #include <sys/hakios.input.h>
+ #include <sys/hakios.virtio_blk.h>
+ #include <sys/proc.h>
++#include <sys/proc_internal.h>
++#include <sys/file_internal.h>
++#include <miscfs/apfs/apfs_write.h>
+ #include <kern/thread.h>
+ #include <libkern/OSAtomic.h>
+ #include <machine/machine_routines.h>
+@@ -37,18 +40,95 @@
+  * a container block is a multiple of the device's block size (both are powers of two and
+  * the container's is at least 4096), so every read lines up.
+  */
++struct apfs_image_run {
++	uint8_t *blocks;
++	size_t capacity;
++	size_t length;
++	uint64_t start;
++};
++
+ struct apfs_devctx {
++	struct apfs_image_run *run;       /* only while am_lock is held */
++	struct fileglob *image;
++	uint64_t image_size;
+ 	vnode_t  dc_devvp;
+ 	uint32_t dc_devblock;
+ 	uint64_t dc_base;               /* where on the device the container starts (bytes) */
+ };
+ 
++/* Only anonymous, root-owned scratch images use regular-file I/O. */
++static int
++apfs_image_io(struct apfs_devctx *dc, enum uio_rw dir, uint64_t off, void *bytes, size_t len)
++{
++	if (off > dc->image_size || len > dc->image_size - off || len > INT_MAX) {
++		return EIO;
++	}
++	struct apfs_image_run *run = dc->run;
++	if (dir == UIO_READ && run != NULL && run->length && off >= run->start &&
++	    off - run->start < run->length && len <= run->length - (off - run->start)) {
++		memcpy(bytes, run->blocks + (off - run->start), len);
++		return 0;
++	}
++	int resid = 0;
++	int error = vn_rdwr(dir, dc->dc_devvp, bytes, (int)len, off, UIO_SYSSPACE,
++	    0, dc->image->fg_cred, &resid, current_proc());
++	return error ? error : (resid ? EIO : 0);
++}
++
++static int
++apfs_image_write(void *ctx, uint64_t off, const void *bytes, size_t len)
++{
++	struct apfs_devctx *dc = ctx;
++	struct apfs_image_run *run = dc->run;
++	if (run == NULL || len != APFS_META_CHUNK || off > dc->image_size ||
++	    len > dc->image_size - off || len > run->capacity - run->length) return EIO;
++	if (!run->length) run->start = off;
++	if (off != run->start + run->length) return ENOTSUP;
++	memcpy(run->blocks + run->length, bytes, len);
++	run->length += len;
++	return 0;
++}
++
++/* Validate every block before a single write to the private backing file.
++ * Fragmented ranges require a metadata transaction and are refused here. */
++int
++apfs_image_overwrite(struct apfs_mount *am, uint64_t oid, uint64_t off,
++    const void *bytes, size_t len, int ioflag)
++{
++	if (len == 0 || len > APFS_IMAGE_IO_MAX) return EINVAL;
++	size_t capacity = roundup((off % APFS_META_CHUNK) + len, APFS_META_CHUNK);
++	struct apfs_image_run run = {
++		.blocks = kalloc_data(capacity, Z_WAITOK), .capacity = capacity,
++	};
++	if (run.blocks == NULL) return ENOMEM;
++	struct apfs_devctx *dc = am->am_nx.dev.ctx;
++	struct apfs_write_report report;
++	apfs_lock(am);
++	dc->run = &run;
++	int error = apfs_write_in_place(&am->am_vol, oid, off, bytes, len, &report);
++	dc->run = NULL;
++	if (!error && run.length != capacity) error = EIO;
++	if (!error) {
++		int resid = 0;
++		error = vn_rdwr(UIO_WRITE, dc->dc_devvp, (caddr_t)run.blocks, (int)run.length,
++		    run.start, UIO_SYSSPACE, IO_UNIT | (ioflag & IO_SYNC), dc->image->fg_cred,
++		    &resid, current_proc());
++		if (!error && resid != 0) error = EIO;
++	}
++	apfs_unlock(am);
++	kfree_data(run.blocks, capacity);
++	return error;
++}
++
+ static int
+ apfs_dev_read(void *ctx, uint64_t off, void *buf, size_t len)
+ {
+ 	struct apfs_devctx *dc = ctx;
+ 	char *out = buf;
+ 
++	if (dc->image != NULL) {
++		return apfs_image_io(dc, UIO_READ, off, buf, len);
++	}
+ 	off += dc->dc_base;
+ 	if ((off % dc->dc_devblock) != 0) {
+ 		return EINVAL;
+@@ -96,6 +176,9 @@
+ 	struct apfs_devctx *dc = ctx;
+ 	char *out = buf;
+ 
++	if (dc->image != NULL) {
++		return apfs_image_io(dc, UIO_READ, off, buf, len);
++	}
+ 	off += dc->dc_base;
+ 	if ((off % dc->dc_devblock) != 0 || (len % dc->dc_devblock) != 0) {
+ 		return EINVAL;
+@@ -148,6 +231,7 @@
+  * cryptex, each its own container.  Under apfs_pool_lock.
+  */
+ static struct apfs_mount *apfs_mounts;
++static bool apfs_image_busy;  /* under apfs_pool_lock */
+ 
+ static bool
+ apfs_device_held(dev_t rdev)
+@@ -989,7 +1073,8 @@
+  * that has a root directory.
+  */
+ static int
+-apfs_mount_common(mount_t mp, vnode_t devvp, vfs_context_t ctx, uint32_t container, int volume)
++apfs_mount_common(mount_t mp, vnode_t devvp, vfs_context_t ctx, uint32_t container, int volume,
++    struct fileglob *image, uint64_t image_size)
+ {
+ 	struct apfs_mount *am;
+ 	struct apfs_devctx *dc;
+@@ -999,11 +1084,16 @@
+ 	uint64_t devblocks = 0, nx_size = 0;
+ 	int error;
+ 
+-	if (VNOP_IOCTL(devvp, DKIOCGETBLOCKSIZE, (caddr_t)&devblock, 0, ctx) != 0 ||
++	if (image != NULL) {
++		devblock = APFS_META_CHUNK;
++		devblocks = image_size / devblock;
++	} else if (VNOP_IOCTL(devvp, DKIOCGETBLOCKSIZE, (caddr_t)&devblock, 0, ctx) != 0 ||
+ 	    devblock == 0 || (APFS_META_CHUNK % devblock) != 0) {
+ 		return EINVAL;
+ 	}
+-	(void)VNOP_IOCTL(devvp, DKIOCGETBLOCKCOUNT, (caddr_t)&devblocks, 0, ctx);
++	if (image == NULL) {
++		(void)VNOP_IOCTL(devvp, DKIOCGETBLOCKCOUNT, (caddr_t)&devblocks, 0, ctx);
++	}
+ 
+ 	am = kalloc_type(struct apfs_mount, Z_WAITOK | Z_ZERO);
+ 	if (am == NULL) {
+@@ -1016,7 +1106,7 @@
+ 		uint32_t ubc = 1;
+ 
+ 		(void)PE_parse_boot_argn("apfs_ubc_read", &ubc, sizeof(ubc));
+-		am->am_ubc_read = (ubc != 0);
++		am->am_ubc_read = image == NULL && ubc != 0;
+ 	}
+ 	am->am_procs = kalloc_data(APFS_LOCK_PROCS * sizeof(am->am_procs[0]), Z_WAITOK | Z_ZERO);
+ 	am->am_mp = mp;
+@@ -1028,6 +1118,8 @@
+ 		apfs_free_mount(am);
+ 		return ENOMEM;
+ 	}
++	dc->image = image;
++	dc->image_size = image_size;
+ 	dc->dc_devvp = devvp;
+ 	dc->dc_devblock = devblock;
+ 	{
+@@ -1051,6 +1143,10 @@
+ 			bc = 0;
+ 			for (int b = 7; b >= 0; b--) {
+ 				bc = (bc << 8) | sb[40 + b];
++			}
++			if (image != NULL && (bs != devblock || bc != devblocks)) {
++				error = EINVAL;
++				break;
+ 			}
+ 			nx_size = bc * bs;
+ 			if (bs < 4096 || bc == 0 || (nx_size % devblock) != 0 ||
+@@ -1080,6 +1176,9 @@
+ 	dev.size = nx_size;
+ 	dev.read = apfs_dev_read;
+ 	dev.read_data = apfs_dev_read_data;
++	if (image != NULL && (!vfs_isrdonly(mp) || vfs_iswriteupgrade(mp))) {
++		dev.write = apfs_image_write;
++	}
+ 
+ 	error = apfs_nx_open(&am->am_nx, &dev);
+ 	if (error) {
+@@ -1097,8 +1196,10 @@
+ 	}
+ 
+ 	/* apfs_nx_open() starts from a clean slate, so the lock is handed over only now */
+-	am->am_nx.unlock = apfs_lib_unlock;
+-	am->am_nx.relock = apfs_lib_relock;
++	if (image == NULL) {
++		am->am_nx.unlock = apfs_lib_unlock;
++		am->am_nx.relock = apfs_lib_relock;
++	}
+ 	am->am_nx.lock_ctx = am;
+ 	am->am_iobuf_size = APFS_IOBUF_DEFAULT;
+ 	{
+@@ -1116,7 +1217,7 @@
+ 	 * port's other disks (md, the resident image; rsp, part of an image) answer with a
+ 	 * memory copy.  Boot-arg apfs_cheap=0/1 says otherwise.
+ 	 */
+-	{
++	if (image == NULL) {
+ 		dev_t rdev = vnode_specrdev(devvp);
+ 		uint32_t cheap;
+ 
+@@ -1129,7 +1230,7 @@
+ 		    "are worth putting together");
+ 	}
+ 	apfs_pool_start();
+-	if (apfs_pool_threads > 0) {
++	if (image == NULL && apfs_pool_threads > 0) {
+ 		am->am_nx.parallel = apfs_parallel;
+ 		am->am_nx.parallel_max = apfs_pool_threads + 1;
+ 	}
+@@ -1162,10 +1263,30 @@
+ 			return EINVAL;
+ 		}
+ 	}
++	if (dev.write != NULL) {
++		unsigned int volumes = 0;
++		for (unsigned int i = 0; i < APFS_NX_MAX_FILE_SYSTEMS; ++i) {
++			if (am->am_nx.fs_oid[i]) volumes++;
++		}
++		if (volumes != 1 || am->am_vol.role != 0 ||
++		    am->am_vol.fs_flags != APFS_FS_UNENCRYPTED ||
++		    am->am_vol.incompat != APFS_INCOMPAT_NORMALIZATION_INSENSITIVE ||
++		    apfs_write_volume_ok(&am->am_vol, NULL) != 0) {
++			kfree_type(struct apfs_devctx, dc);
++			apfs_free_mount(am);
++			return EROFS;
++		}
++	}
+ 	am->am_root_id = APFS_ROOT_DIR_INO_NUM;
+ 
+ 	vfs_setfsprivate(mp, am);
+-	vfs_setflags(mp, MNT_RDONLY | MNT_LOCAL);
++	/* A new mount inherits MNT_RDONLY from the registered filesystem.
++	 * XNU records the caller's read-write request as MNTK_WANTRDWR. */
++	if (image != NULL) {
++		vfs_clearflags(mp, MNT_UNKNOWNPERMISSIONS);
++		if (dev.write != NULL) vfs_clearflags(mp, MNT_RDONLY);
++	}
++	vfs_setflags(mp, MNT_LOCAL | (image != NULL ? MNT_NOSUID | MNT_NODEV | MNT_NOEXEC : MNT_RDONLY));
+ 	vfs_setlocklocal(mp);
+ 
+ 	sp = vfs_statfs(mp);
+@@ -1178,12 +1299,17 @@
+ 	sp->f_files = am->am_vol.num_files + am->am_vol.num_dirs;
+ 	sp->f_ffree = 0;
+ 	/* (several volumes of one device are told apart by which container and volume) */
+-	sp->f_fsid.val[0] = (int32_t)vnode_specrdev(devvp);
+-	sp->f_fsid.val[1] = (int32_t)((vfs_typenum(mp) & 0xff) | (container << 8) | (am->am_vol.index << 20));
++	if (image != NULL) {
++		vfs_getnewfsid(mp);
++		am->am_rdev = NODEV;
++	} else {
++		am->am_rdev = vnode_specrdev(devvp);
++		sp->f_fsid.val[0] = (int32_t)am->am_rdev;
++		sp->f_fsid.val[1] = (int32_t)((vfs_typenum(mp) & 0xff) | (container << 8) | (am->am_vol.index << 20));
++	}
+ 	strlcpy(sp->f_fstypename, "apfs", sizeof(sp->f_fstypename));
+ 
+ 	apfs_the_mount = am;
+-	am->am_rdev = vnode_specrdev(devvp);
+ 	lck_mtx_lock(&apfs_pool_lock);
+ 	am->am_next = apfs_mounts;
+ 	apfs_mounts = am;
+@@ -1208,7 +1334,68 @@
+ 
+ 	(void)PE_parse_boot_argn("apfs_root_c", &c, sizeof(c));
+ 	(void)PE_parse_boot_argn("apfs_root_v", &v, sizeof(v));
+-	return apfs_mount_common(mp, devvp, ctx, c, v);
++	return apfs_mount_common(mp, devvp, ctx, c, v, NULL, 0);
++}
++
++static int
++apfs_mount_image(mount_t mp, const char *number, vfs_context_t ctx)
++{
++	if (vfs_iskernelmount(mp) || !vfs_context_issuser(ctx)) {
++		return EPERM;
++	}
++	int fd = 0;
++	if (*number == 0) return EINVAL;
++	for (; *number; number++) {
++		if (*number < '0' || *number > '9' || fd > (INT_MAX - 9) / 10) return EINVAL;
++		fd = fd * 10 + *number - '0';
++	}
++	proc_t proc = vfs_context_proc(ctx);
++	struct fileproc *fp;
++	vnode_t vp;
++	int error = fp_getfvp(proc, fd, &fp, &vp);
++	if (error) return error;
++	struct fileglob *fg = fp->fp_glob;
++	bool reserved = false;
++	error = vnode_getwithref(vp);
++	if (error == 0) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_WANTED(&va, va_uid);
++		VATTR_WANTED(&va, va_nlink);
++		VATTR_WANTED(&va, va_data_size);
++		if (!vnode_isreg(vp) || strcmp(vfs_statfs(vnode_mount(vp))->f_fstypename, "hfs") ||
++		    (fg->fg_flag & (FREAD | FWRITE | FAPPEND)) != (FREAD | FWRITE)) {
++			error = EINVAL;
++		} else {
++			error = vnode_getattr(vp, &va, ctx);
++		}
++		if (!error && (!VATTR_IS_SUPPORTED(&va, va_uid) || va.va_uid != 0 ||
++		    !VATTR_IS_SUPPORTED(&va, va_nlink) || va.va_nlink != 0 ||
++		    !VATTR_IS_SUPPORTED(&va, va_data_size) || va.va_data_size < 4096 ||
++		    va.va_data_size > 64 * 1024 * 1024 || va.va_data_size % 4096)) error = EINVAL;
++		if (!error) {
++			lck_mtx_lock(&apfs_pool_lock);
++			reserved = !apfs_image_busy;
++			if (reserved) apfs_image_busy = true;
++			lck_mtx_unlock(&apfs_pool_lock);
++			error = reserved ? apfs_mount_common(mp, vp, ctx, 0, 0, fg, va.va_data_size) : EBUSY;
++		}
++		if (!error) {
++			proc_fdlock(proc);
++			fg_ref(proc, fg);
++			proc_fdunlock(proc);
++			strlcpy(vfs_statfs(mp)->f_mntfromname, "anonymous APFS image", MAXPATHLEN);
++		} else {
++			vnode_put(vp);
++			if (reserved) {
++				lck_mtx_lock(&apfs_pool_lock);
++				apfs_image_busy = false;
++				lck_mtx_unlock(&apfs_pool_lock);
++			}
++		}
++	}
++	fp_drop(proc, fd, fp, 0);
++	return error;
+ }
+ 
+ /*
+@@ -1228,6 +1415,8 @@
+ 	int error;
+ 
+ 	if (vfs_isupdate(mp)) {
++		struct apfs_mount *am = APFS_MP(mp);
++		if (am && ((struct apfs_devctx *)am->am_nx.dev.ctx)->image) return ENOTSUP;
+ 		/* nothing about a mounted volume can change, least of all to read-write */
+ 		return vfs_iswriteupgrade(mp) ? EROFS : 0;
+ 	}
+@@ -1248,6 +1437,11 @@
+ 		    ? 0 : ENAMETOOLONG;
+ 	} else {
+ 		error = copyinstr(data, path, MAXPATHLEN, &len);
++	}
++	if (!error && strncmp(path, "imagefd=", 8) == 0) {
++		error = apfs_mount_image(mp, path + 8, ctx);
++		kfree_data(path, MAXPATHLEN);
++		return error;
+ 	}
+ 	/* "DEVICE[,c=N][,v=M]": the container (from 0) and the volume (by index) */
+ 	if (error == 0) {
+@@ -1291,7 +1485,7 @@
+ 			 * The iocount from the lookup is kept for as long as the volume is
+ 			 * mounted; apfs_unmount() closes and drops it.
+ 			 */
+-			error = apfs_mount_common(mp, vp, ctx, container, volume);
++			error = apfs_mount_common(mp, vp, ctx, container, volume, NULL, 0);
+ 			if (error == 0) {
+ 				APFS_MP(mp)->am_owns_devvp = true;
+ 				APFS_MP(mp)->am_shares_devvp = shared;
+@@ -1348,7 +1542,16 @@
+ 		}
+ 		vnode_put(am->am_devvp);
+ 	}
++	struct apfs_devctx *dc = am->am_nx.dev.ctx;
++	if (dc->image != NULL) {
++		vnode_put(dc->dc_devvp);
++		fg_drop(NULL, dc->image);
++		lck_mtx_lock(&apfs_pool_lock);
++		apfs_image_busy = false;
++		lck_mtx_unlock(&apfs_pool_lock);
++	}
+ 	apfs_free_mount(am);
++	kfree_type(struct apfs_devctx, dc);
+ 	return 0;
+ }
+ 
+@@ -1438,11 +1641,11 @@
+ 	return 0;
+ }
+ 
+-/* Nothing is ever dirty. */
+ static int
+-apfs_sync(__unused mount_t mp, __unused int waitfor, __unused vfs_context_t ctx)
+-{
+-	return 0;
++apfs_sync(mount_t mp, int waitfor, vfs_context_t ctx)
++{
++	struct apfs_mount *am = APFS_MP(mp);
++	return am->am_nx.dev.write ? VNOP_FSYNC(am->am_devvp, waitfor, ctx) : 0;
+ }
+ 
+ static int
+--- a/bsd/miscfs/apfs/apfs_vnops.c
++++ b/bsd/miscfs/apfs/apfs_vnops.c
+@@ -9,6 +9,7 @@
+ #include <libkern/OSAtomic.h>
+ #include <libkern/libkern.h>
+ #include <miscfs/apfs/apfs.h>
++#include <miscfs/apfs/apfs_write.h>
+ #include <sys/attr.h>
+ #include <sys/dirent.h>
+ #include <sys/errno.h>
+@@ -1103,12 +1104,52 @@
+ static int
+ apfs_vnop_open(struct vnop_open_args *ap)
+ {
++	if ((ap->a_mode & FWRITE) && APFS_VP_MOUNT(ap->a_vp)->am_nx.dev.write &&
++	    !vfs_isrdonly(vnode_mount(ap->a_vp))) {
++		if (!vnode_isreg(ap->a_vp) || (ap->a_mode & (O_TRUNC | O_APPEND))) return ENOTSUP;
++		return 0;
++	}
+ 	if (ap->a_mode & (FWRITE | O_TRUNC | O_CREAT)) {
+ 		return EROFS;
+ 	}
+ 	return 0;
+ }
+ 
++/* Bounded writes into existing, unshared extents of an isolated image. */
++static int
++apfs_vnop_write(struct vnop_write_args *ap)
++{
++	struct apfs_node *an = APFS_VP(ap->a_vp);
++	struct apfs_mount *am = an->an_mount;
++	uio_t uio = ap->a_uio;
++	off_t off = uio_offset(uio);
++	ssize_t len = uio_resid(uio);
++	if (!am->am_nx.dev.write || vfs_isrdonly(am->am_mp)) return EROFS;
++	if (!vnode_isreg(ap->a_vp) || off < 0 || len < 0) return EINVAL;
++	if (ap->a_ioflag & IO_APPEND) return ENOTSUP;
++	if (len == 0) return 0;
++	if ((uint64_t)off > an->an_size || (uint64_t)len > an->an_size - (uint64_t)off) return EFBIG;
++	if (len > APFS_IMAGE_IO_MAX) return ENOTSUP;
++	void *buf = kalloc_data(len, Z_WAITOK);
++	if (buf == NULL) return ENOMEM;
++	uio_t shadow = uio_duplicate(uio);
++	int error = shadow ? uiomove(buf, (int)len, shadow) : ENOMEM;
++	if (!error) {
++		error = apfs_image_overwrite(am, an->an_id, off, buf, len, ap->a_ioflag);
++		if (!error) uio_update(uio, len);
++	}
++	if (shadow) uio_free(shadow);
++	kfree_data(buf, len);
++	return error;
++}
++
++static int
++apfs_vnop_fsync(struct vnop_fsync_args *ap)
++{
++	struct apfs_mount *am = APFS_VP_MOUNT(ap->a_vp);
++	return am->am_nx.dev.write ? VNOP_FSYNC(am->am_devvp, ap->a_waitfor, ap->a_context) : 0;
++}
++
+ static int
+ apfs_vnop_close(__unused struct vnop_close_args *ap)
+ {
+@@ -1116,9 +1157,9 @@
+ }
+ 
+ static int
+-apfs_vnop_mmap(__unused struct vnop_mmap_args *ap)
+-{
+-	/* the mount is read-only, so VFS has already refused a writable mapping */
++apfs_vnop_mmap(struct vnop_mmap_args *ap)
++{
++	if (APFS_VP_MOUNT(ap->a_vp)->am_nx.dev.write) return ENOTSUP;
+ 	return 0;
+ }
+ 
+@@ -1244,7 +1285,8 @@
+ 	{ .opve_op = &vnop_read_desc, .opve_impl = (VOPFUNC)apfs_vnop_read },
+ 	{ .opve_op = &vnop_getxattr_desc, .opve_impl = (VOPFUNC)apfs_vnop_getxattr },
+ 	{ .opve_op = &vnop_listxattr_desc, .opve_impl = (VOPFUNC)apfs_vnop_listxattr },
+-	{ .opve_op = &vnop_fsync_desc, .opve_impl = (VOPFUNC)nop_fsync },
++	{ .opve_op = &vnop_fsync_desc, .opve_impl = (VOPFUNC)apfs_vnop_fsync },
++	{ .opve_op = &vnop_write_desc, .opve_impl = (VOPFUNC)apfs_vnop_write },
+ 	{ .opve_op = &vnop_readdir_desc, .opve_impl = (VOPFUNC)apfs_vnop_readdir },
+ 	{ .opve_op = &vnop_readlink_desc, .opve_impl = (VOPFUNC)apfs_vnop_readlink },
+ 	{ .opve_op = &vnop_inactive_desc, .opve_impl = (VOPFUNC)apfs_vnop_inactive },
