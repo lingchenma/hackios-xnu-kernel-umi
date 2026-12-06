@@ -25,6 +25,9 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
+import uuid
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -35,7 +38,8 @@ import mkapfs                                                   # noqa: E402
 BS = 4096
 WORK = os.path.join(ROOT, 'apfs-work', 'write-tests')
 TOOL = os.path.join(ROOT, 'apfs-work', 'apfs-tool')
-APFSCK = os.path.join(ROOT, 'xnu-deps', 'build', 'apfsprogs', 'apfsck', 'apfsck')
+# write-tests.sh exports the apfsck built for this host (build-apfsck.sh)
+APFSCK = os.environ.get('APFSCK') or os.path.join(ROOT, 'xnu-deps', 'build', 'apfsprogs', 'apfsck', 'apfsck')
 
 failures = []
 done = 0
@@ -129,7 +133,20 @@ def read_7z_bytes(image, path):
     return None if p.returncode != 0 else p.stdout
 
 
+def have_7z():
+    """A real 7-Zip on PATH (sysimage/unpack.sh needs it too); a missing one or a stand-in that is not
+    7-Zip is skipped, with a note, rather than counted as a reader that cannot read anything."""
+    try:
+        p = subprocess.run(['7z', 'i'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return p.returncode == 0 and b'7-Zip' in p.stdout
+
+
 READERS = [('apfs.py', read_py_bytes), ('7-Zip', read_7z_bytes), ('apfs-tool', read_tool_bytes)]
+if not have_7z():
+    print('[skip] 7-Zip is not installed here: the files are compared between apfs.py and apfs-tool only')
+    READERS = [r for r in READERS if r[0] != '7-Zip']
 
 
 def contents(image, path):
@@ -894,9 +911,220 @@ def test_transaction():
     say(good, 'twenty transactions one after another, each one clean: both rings go round')
 
 
+def test_namespace():
+    probe = [sys.executable, os.path.join(HERE, 'txn-probe.py')]
+    directory = '/Downloads'
+    source = '/sub/text'
+    target = directory + '/tést.ipa'
+    base, image = fresh('namespace')
+    wanted = read_py_bytes(base, source)
+    rc, out = run(*probe, image, directory, '--mkdir')
+    if not say(rc == 0, 'create Downloads in a new checkpoint' + (out if rc else '')):
+        return
+    before_move = image + '.before-move'
+    shutil.copyfile(image, before_move)
+    rc, out = run(*probe, image, source, '--rename-to', target)
+    if not say(rc == 0, 'move an existing file from another directory' + (out if rc else '')):
+        return
+    total = int(out.split(' of ')[1].split()[0])
+    clean, details = read_apfsck(image)
+    say(clean, 'independent checker accepts the renamed inode, directory records and free queues' + details)
+    c = apfs.Container(image)
+    try:
+        vol = c.volumes()[0]
+        oid, _ = vol.lookup(target)
+        parent, _ = vol.lookup(directory)
+        oldparent, _ = vol.lookup('/sub')
+        inode = vol.inode(oid)
+        say(vol.lookup(source) is None and inode.parent_id == parent and
+            inode.xf[apfs.INO_EXT_TYPE_NAME] == 'tést.ipa\0'.encode() and
+            vol.inode(parent).nchildren == 1 and vol.inode(oldparent).nchildren == 0 and
+            inode.contents() == wanted,
+            'both parent counts, the inode name, the inode parent and the file contents agree')
+    finally:
+        c.close()
+    before_invalid = image + '.before-invalid'
+    shutil.copyfile(image, before_invalid)
+    for args in [(directory, '--mkdir'), (source, '--rename-to', '/new'),
+                 ('/missing/child', '--mkdir'), (directory + '/te\u0301st.ipa', '--mkdir')]:
+        rc, _ = run(*probe, image, *args)
+        say(rc != 0 and not changed_blocks(image, before_invalid),
+            'refused without changing the image: ' + ' '.join(args))
+
+    for k in range(total + 1):
+        partial = image + '.interrupted'
+        shutil.copyfile(before_move, partial)
+        rc, out = run(*probe, partial, source, '--rename-to', target, '--stop-after', str(k))
+        c = apfs.Container(partial)
+        try:
+            vol = c.volumes()[0]
+            committed = k >= total - 1
+            path, missing = (target, source) if committed else (source, target)
+            oid, _ = vol.lookup(path)
+            valid = vol.lookup(missing) is None and vol.inode(oid).contents() == wanted
+        finally:
+            c.close()
+        ok, details = read_apfsck(partial, crash=False)
+        if not (rc == 0 and valid and ok):
+            say(False, 'interrupted rename at write %d: %s%s' % (k, out, details))
+            return
+    say(True, 'all %d interruption points expose one complete name and the original contents' % (total + 1))
+
+    def recover_predecessor(path):
+        # A separate test copy: select the previous checkpoint using only its
+        # descriptor and block-zero mirror. Leave all referenced metadata alone.
+        c = apfs.Container(path)
+        try:
+            desc = [(apfs.obj_hdr(blk)[1], index, blk)
+                    for index in range(c.nx['xp_desc_base'], c.nx['xp_desc_base'] + c.nx['xp_desc_blocks'])
+                    for blk in [c.blocks.raw(index)] if blk[32:36] == b'NXSB' and apfs.checksum_ok(blk)]
+        finally:
+            c.close()
+        latest, prev = sorted(desc, reverse=True)[:2]
+        assert prev[0] == latest[0] - 1
+        with open(path, 'r+b') as f:
+            f.seek(latest[1] * BS)
+            f.write(bytes(BS))
+            f.seek(0)
+            f.write(prev[2])
+
+    before_mtime = mtime_of(image, target)
+    for i in range(20):
+        rc, out = run(*probe, image, target)
+        if rc:
+            say(False, out)
+            return
+        recovery = image + '.recover'
+        shutil.copyfile(image, recovery)
+        recover_predecessor(recovery)
+        ok, details = read_apfsck(recovery)
+        if (not ok or read_tool_bytes(recovery, target) != wanted or
+                mtime_of(recovery, target) != before_mtime + i * 1000000000):
+            say(False, 'previous checkpoint of transaction %d: %s' % (i + 4, details))
+            return
+    say(True, '20 consecutive commits retain a checkable predecessor, including after ring wrap')
+
+
+def test_create_file():
+    probe = [sys.executable, os.path.join(HERE, 'txn-probe.py')]
+    base, image = fresh('file-creation')
+    payload = Path(WORK) / 'file-creation.input'
+    data = bytes(range(251)) * 33
+    payload.write_bytes(data)
+    dest = '/sub/new.bin'
+    cmd = [dest, '--create-file', str(payload)]
+    rc, out = run(*probe, image, *cmd)
+    if not say(rc == 0, 'create a new file spanning several APFS blocks' + (out if rc else '')):
+        return
+    total = int(out.split(' of ')[1].split()[0])
+    for k in range(total + 1):
+        partial = image + '.interrupted'
+        shutil.copyfile(base, partial)
+        rc, out = run(*probe, partial, *cmd, '--stop-after', str(k))
+        ok, details = read_apfsck(partial, crash=False)
+        c = apfs.Container(partial)
+        try:
+            vol = c.volumes()[0]
+            hit = vol.lookup(dest)
+            published = k >= total - 1
+            intact = vol.inode(hit[0]).contents() == data if hit else True
+            ok = ok and bool(hit) == published and intact
+        finally:
+            c.close()
+        if rc or not ok:
+            say(False, 'file creation interrupted at %d: %s%s' % (k, out, details))
+            return
+    say(True, '%d interruption points preserve an absent or fully readable new file' % (total + 1))
+    before = Path(image).read_bytes()
+    rc, _ = run(*probe, image, *cmd)
+    say(rc != 0 and Path(image).read_bytes() == before, 'existing destination is preserved byte-for-byte')
+    with payload.open('wb') as f:
+        f.truncate(len(before))
+    rc, _ = run(*probe, image, '/no-room', '--create-file', str(payload))
+    say(rc != 0 and Path(image).read_bytes() == before,
+        'out-of-space planning leaves all on-disk blocks unchanged')
+    payload.write_bytes(b'')
+    rc, out = run(*probe, image, '/empty-created', '--create-file', str(payload))
+    clean, details = read_apfsck(image)
+    say(rc == 0 and clean and read_py_bytes(image, '/empty-created') == b'',
+        'zero-length creation and a second checkpoint validate' + (out + details if rc or not clean else ''))
+
+
+def test_volume_uuid():
+    """Each volume answers with its own UUID (the mount's f_uuid in the kernel), not the container's."""
+    with tempfile.TemporaryDirectory(dir=WORK) as tmp:
+        root = Path(tmp)
+        (root / 'src').mkdir()
+        (root / 'src' / 'marker').write_bytes(b'uuid\n')
+        image = root / 'three.apfs'
+        rc, out = run(sys.executable, os.path.join(HERE, 'mkapfs.py'), '-o', str(image),
+                      *('V%d=%s' % (i, root / 'src') for i in range(3)))
+        if not say(rc == 0, 'a three-volume image' + (out if rc else '')):
+            return
+        rc, out = run(TOOL, 'info', str(image))
+        got = [line.split()[1] for line in out.splitlines() if line.strip().startswith('uuid ')]
+        c = apfs.Container(str(image))
+        try:
+            want = [str(uuid.UUID(bytes=bytes(v.vol_uuid))) if isinstance(v.vol_uuid, (bytes, bytearray))
+                    else str(v.vol_uuid) for v in c.volumes()]
+            nx = c.nx['uuid']
+            nx = str(uuid.UUID(bytes=bytes(nx))) if isinstance(nx, (bytes, bytearray)) else str(nx)
+        finally:
+            c.close()
+        say(rc == 0 and got == want and len(set(got)) == 3 and nx not in got,
+            "the kernel's reader gives every volume its own UUID, none of them the container's" +
+            ('' if got == want else ': %s against %s' % (got, want)))
+
+
+def test_native_mount():
+    if sys.platform != 'darwin':
+        print('[skip] native APFS mount requires macOS')
+        return
+    with tempfile.TemporaryDirectory(dir=WORK) as tmp:
+        root = Path(tmp)
+        seed, mount, image = root / 'seed', root / 'mnt', root / 'isolated.dmg'
+        seed.mkdir()
+        mount.mkdir()
+        payload = bytes(range(256)) * 31
+        (seed / 'sample.tmp').write_bytes(payload)
+        subprocess.run([sys.executable, Path(HERE) / 'mkapfs.py', '--slack', '2048',
+                        '-o', image, f'NamespaceTest={seed}'], check=True, stdout=subprocess.DEVNULL)
+        source = seed.parent / 'input.bin'
+        source.write_bytes(payload + b'new file')
+        for args in [('/Downloads', '--mkdir'), ('/sample.tmp', '--rename-to', '/Downloads/sample.ipa'),
+                     ('/Downloads/created.bin', '--create-file', str(source))]:
+            subprocess.run([sys.executable, Path(HERE) / 'txn-probe.py', image, *args],
+                           check=True, stdout=subprocess.DEVNULL)
+        for mode in ('-readwrite', '-readonly'):
+            subprocess.run(['hdiutil', 'attach', '-nobrowse', mode, '-mountpoint', mount, image],
+                           check=True, stdout=subprocess.DEVNULL)
+            try:
+                directory = mount / 'Downloads'
+                assert (directory / 'sample.ipa').read_bytes() == payload
+                assert (directory / 'created.bin').read_bytes() == source.read_bytes()
+                assert not (mount / 'sample.tmp').exists()
+                staged, saved = directory / 'native.tmp', directory / 'native.txt'
+                if mode == '-readwrite':
+                    with staged.open('xb') as f:
+                        f.write(b'native write\n')
+                        f.flush()
+                        os.fsync(f.fileno())
+                    staged.rename(saved)
+                assert saved.read_bytes() == b'native write\n' and not staged.exists()
+            finally:
+                subprocess.run(['hdiutil', 'detach', mount], check=True, stdout=subprocess.DEVNULL)
+        rc, result = run('/sbin/fsck_apfs', '-n', image)
+        say(rc == 0, 'Apple driver mounts and writes to the generated image and reads both files after remount' +
+            (result if rc else ''))
+
+
 TESTS = {
     'baseline': test_baseline,
     'transaction': test_transaction,
+    'namespace': test_namespace,
+    'file-creation': test_create_file,
+    'volume-uuid': test_volume_uuid,
+    'native-mount': test_native_mount,
     'writes': test_writes,
     'refusals': test_refusals,
     'volume-gates': test_volume_gates,

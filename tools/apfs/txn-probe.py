@@ -1,34 +1,21 @@
 #!/usr/bin/env python3
-"""Measure what a real APFS transaction costs, by doing one.
+"""Make a metadata transaction on a disposable single-leaf mkapfs image.
 
-apfs_write.c replaces a file's bytes where they lie and touches no metadata at all, which is
-why it needs no transaction and cannot leave the volume unmountable.  The next milestone --
-changing anything at all about a file, its length, its name, its existence -- needs the whole
-machinery: fresh copies of every structure from the changed record up to the container
-superblock, in free space, published by one block.  Rather than guess what that costs, this
-does it: one field of one inode changed and committed as a new checkpoint, on an image made by
-mkapfs.py, and then apfsck and the readers are asked whether it worked.
-
-What it is not: a writer.  It handles exactly the shape mkapfs.py produces (one volume, one
-node per tree, one chunk of space, no snapshots, no clones) and says so and stops otherwise.
-That makes what it does a lower bound on the cost, not an estimate of it -- the general case
-has multi-level trees to split and merge, several chunks and chunk-info blocks to allocate
-across, free queues to keep, and a reaper.
-
-The one cheat, and it is named here because it is the difference between this and a filesystem:
-the blocks the old checkpoint used are marked free in the chunk bitmap straight away instead of
-being put on a free queue keyed by the transaction they were freed in.  The live checkpoint is
-consistent -- apfsck agrees -- but the previous one is no longer safe to go back to, because
-nothing stops the next transaction from allocating the blocks it still refers to.  Doing that
-properly means the two free queues, which is why they are counted below as not done.
-
-usage: txn-probe.py IMAGE PATH [--field mod_time|size] [--stop-after N]
-       --stop-after N: write only the first N blocks of the transaction and leave it unfinished,
-                       which is this script's power failure.
+The default operation advances an inode's modification time by one second.
+--mkdir inserts a directory. --create-file publishes a regular file and its data.
+--rename-to moves a singly linked regular file to a free name. --stop-after
+simulates interruption between block writes.
+The main and internal-pool free queues retain the previous checkpoint's
+metadata while a new checkpoint is prepared.
 """
+import argparse
+import fcntl
 import os
+import stat
 import struct
 import sys
+import time
+import unicodedata
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -37,7 +24,7 @@ import mkapfs                                                   # noqa: E402
 
 BS = 4096
 INVALID = 0xffff
-SM_BITMAP_XID_OFF = mkapfs.SM_BITMAP_XID_OFF
+WRITER = b'txn-probe.py'
 
 
 def die(why):
@@ -60,7 +47,13 @@ class Txn:
 
     def __init__(self, path):
         self.path = path
-        self.f = open(path, 'r+b')
+        self.f = os.fdopen(os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK), 'r+b')
+        if not stat.S_ISREG(os.fstat(self.f.fileno()).st_mode):
+            self.f.close()
+            die('a disposable regular image file is required')
+        fcntl.flock(self.f.fileno(), fcntl.LOCK_EX)
+        self.size = os.fstat(self.f.fileno()).st_size
+        self.barriers = set()
         self.pending = []                       # (block number, bytes), in the order to write
         self.touched = {}                       # what kind of structure, how many: the measurement
 
@@ -72,7 +65,8 @@ class Txn:
         return bytearray(self.f.read(n * BS))
 
     def put(self, bno, data):
-        assert len(data) % BS == 0
+        if bno < 0 or len(data) % BS or bno * BS + len(data) > self.size:
+            die('planned write outside the image')
         self.pending.append((bno, bytes(data)))
 
     def commit(self, stop_after=None):
@@ -83,12 +77,14 @@ class Txn:
         for bno, data in self.pending:
             if stop_after is not None and n >= stop_after:
                 break
+            if n in self.barriers:
+                self.f.flush()
+                os.fsync(self.f.fileno())
             self.f.seek(bno * BS)
             self.f.write(data)
             n += 1
         self.f.flush()
         os.fsync(self.f.fileno())
-        self.f.close()
         return n
 
 
@@ -122,6 +118,14 @@ class Image:
         vol = c.volumes()[0]
         self.vol = vol
         self.container = c
+        if (c.block_size != BS or vol.num_snapshots or vol.incompat != 8 or vol.ro_compat or
+                vol.fs_flags != 1 or vol.role or vol.features != 2 or
+                self.vol_blk[0x140:0x160].rstrip(b'\0') not in (b'', WRITER) or
+                self.vol_blk[0x110:0x130].rstrip(b'\0') !=
+                b'mkapfs.py (darwin-redwood)' or
+                self.nx['block_count'] * BS != os.path.getsize(path)):
+            c.close()
+            die('requires a plain single-volume mkapfs test image')
 
     def close(self):
         self.container.close()
@@ -141,6 +145,8 @@ def node_entries(blk):
     is, its length) -- enough to change one in place.  Both shapes of table of contents: the
     file-system tree's entries are of varying size, an object map's are fixed."""
     flags, _level, nkeys = struct.unpack_from('<HHI', blk, 32)
+    if not apfs.checksum_ok(blk):
+        die('bad leaf checksum')
     toc_off, toc_len = struct.unpack_from('<HH', blk, 40)
     toc = 56 + toc_off
     key_base = toc + toc_len
@@ -151,16 +157,21 @@ def node_entries(blk):
         if not root:
             die('a fixed-size node that is not a root: this probe cannot find its key size')
         kl, vl = struct.unpack_from('<II', blk, BS - 40 + 8)
+    if nkeys * (4 if fixed else 8) > toc_len or key_base > val_end:
+        die('invalid leaf table of contents')
     out = []
     for i in range(nkeys):
         if fixed:
             koff, voff = struct.unpack_from('<HH', blk, toc + 4 * i)
-            out.append((bytes(blk[key_base + koff:key_base + koff + kl]),
-                        key_base + koff, kl, val_end - voff, vl))
-            continue
-        koff, kl2, voff, vl2 = struct.unpack_from('<HHHH', blk, toc + 8 * i)
-        out.append((bytes(blk[key_base + koff:key_base + koff + kl2]),
-                    key_base + koff, kl2, val_end - voff, vl2))
+            klen, vlen = kl, 0 if voff == INVALID else vl
+        else:
+            koff, klen, voff, vlen = struct.unpack_from('<HHHH', blk, toc + 8 * i)
+        if (voff == INVALID and (not fixed or struct.unpack_from('<I', blk, 28)[0] != mkapfs.T_FREE_QUEUE) or
+                key_base + koff + klen > val_end or
+                (voff != INVALID and (val_end - voff < key_base or voff < vlen))):
+            die('invalid leaf entry offset')
+        out.append((bytes(blk[key_base + koff:key_base + koff + klen]),
+                    key_base + koff, klen, val_end - voff, vlen))
     return out
 
 
@@ -229,6 +240,29 @@ class Spaceman:
         self.allocated = []
         self.ip_allocated = []
         self.ip_freed = []
+        self.queues = {}
+        for offset in (200, 240):  # sm_fq[SFQ_IP], sm_fq[SFQ_MAIN]
+            count, oid, oldest = struct.unpack_from('<QQQ', self.sm, offset)
+            matches = [paddr for t, st, size, obj, paddr in self.maps
+                       if obj == oid and st == mkapfs.T_FREE_QUEUE and size == BS]
+            if len(matches) != 1:
+                die('missing space manager free queue')
+            node = txn.read(matches[0])
+            one_node_tree(node, 'the free queue')
+            if not apfs.checksum_ok(node) or not (struct.unpack_from('<H', node, 32)[0] & mkapfs.BTNODE_FIXED):
+                die('invalid free queue root')
+            ranges = []
+            for key, _, _, value, vlen in node_entries(node):
+                generation, start = struct.unpack('<QQ', key)
+                length = struct.unpack_from('<Q', node, value)[0] if vlen else 1
+                if generation != img.xid or not length:
+                    die('unsupported free queue generation or empty extent')
+                ranges.append((start, length))
+            if (sum(n for _, n in ranges) != count or oldest != (img.xid if count else 0) or
+                    (img.xid > 1 and not count)):
+                die('inconsistent free queue size or generation')
+            self.queues[offset] = (oid, ranges)
+        self.queue_nodes = {}
 
     # -- the container's blocks
 
@@ -254,10 +288,6 @@ class Spaceman:
         self.allocated += out
         return out
 
-    def free_block(self, b):
-        self._set(self.bmap, b - self.chunk_start, 0)
-        self.freed.append(b)
-
     # -- the internal pool's blocks (chunk bitmaps, chunk-info blocks)
 
     def ip_alloc(self, n=1):
@@ -273,9 +303,45 @@ class Spaceman:
         self.ip_allocated += out
         return out
 
-    def ip_free(self, b):
-        self._set(self.ip_bm, b - self.ip_base, 0)
-        self.ip_freed.append(b)
+    def replace_queue(self, offset, retired, xid, bitmap, base, limit):
+        """Keep blocks retired by this transaction allocated through the next one.
+
+        Blocks retired previously become available only after this transaction's
+        replacements have been allocated. The old checkpoint can be read throughout.
+        """
+        oid, previous = self.queues[offset]
+        for start, length in previous:
+            if start < base or length > base + limit - start:
+                die('free queue extent outside the allocation bitmap')
+            for block in range(start, start + length):
+                if not self._bit(bitmap, block - base):
+                    die('queued block already free')
+                self._set(bitmap, block - base, 0)
+        blocks = sorted(retired)
+        if len(set(blocks)) != len(blocks):
+            die('block retired twice')
+        runs = []
+        for block in blocks:
+            if not base <= block < base + limit or not self._bit(bitmap, block - base):
+                die('retired block is not allocated')
+            if runs and runs[-1][0] + runs[-1][1] == block:
+                runs[-1][1] += 1
+            else:
+                runs.append([block, 1])
+        tree = mkapfs.Tree(mkapfs.T_FREE_QUEUE, mkapfs.EPHEMERAL, fixed=(16, 8),
+                           tree_flags=mkapfs.BTREE_EPHEMERAL | mkapfs.BTREE_ALLOW_GHOSTS)
+        # A single block has a ghost value (an invalid TOC value offset).
+        records = [(struct.pack('<QQ', xid, start), struct.pack('<Q', length) if length > 1 else b'')
+                   for start, length in runs]
+        if tree.plan(records) != 1:
+            die('free queue needs more than one leaf')
+        node = bytearray(tree.build([0], [oid])[0])
+        for i, (_, value) in enumerate(records):
+            if not value:
+                struct.pack_into('<H', node, 56 + 4 * i + 2, INVALID)
+        self.queue_nodes[oid] = node
+        struct.pack_into('<Q', self.sm, offset, len(blocks))
+        struct.pack_into('<Q', self.sm, offset + 16, xid if blocks else 0)
 
     def finish(self, xid, data_at):
         """Write out everything the space manager is made of, into fresh blocks, and return
@@ -283,8 +349,9 @@ class Spaceman:
         txn = self.txn
         # the chunk bitmap and the chunk-info block, both copied inside the internal pool
         new_bmap, new_cib = self.ip_alloc(2)
-        self.ip_free(self.bmap_bno)
-        self.ip_free(self.cib_bno)
+        self.ip_freed = [self.bmap_bno, self.cib_bno]
+        self.replace_queue(200, self.ip_freed, xid, self.ip_bm, self.ip_base, self.ip_blocks)
+        self.replace_queue(240, self.freed, xid, self.bmap, self.chunk_start, self.chunk_blocks)
         in_use = sum(bin(x).count('1') for x in self.bmap[:(self.chunk_blocks + 7) // 8])
         struct.pack_into('<QQIIQ', self.cib, 40, xid, self.chunk_start, self.chunk_blocks,
                          self.chunk_blocks - in_use, new_bmap)
@@ -323,28 +390,219 @@ class Spaceman:
 
 # ---------------------------------------------------------------- the transaction
 
-def transact(path, file_path, field, stop_after=None):
-    img = Image(path)
+def resolve_parent(vol, path):
+    parts = path.split('/')
+    if (parts.pop(0) != '' or not parts or any(p in ('', '.', '..') or '\0' in p or
+            len(p.encode('utf-8')) > 255 for p in parts)):
+        die('expected an absolute path with ordinary filename components')
+    parent = mkapfs.ROOT_DIR_INO
+    for i, name in enumerate(parts):
+        canonical = unicodedata.normalize('NFD', name)
+        hits = [entry for entry in vol.dir_entries(parent)
+                if unicodedata.normalize('NFD', entry[0]) == canonical]
+        if len(hits) > 1:
+            die('ambiguous directory record')
+        if i == len(parts) - 1:
+            return parent, name, hits[0] if hits else None
+        if not hits or hits[0][2] != mkapfs.DT_DIR:
+            die('parent directory does not exist')
+        parent = hits[0][1]
+
+
+def change_inode_name(value, parent, name, now):
+    fixed = bytearray(value[:92])
+    struct.pack_into('<Q', fixed, 0, parent)
+    struct.pack_into('<Q', fixed, 32, now)
+    count, used = struct.unpack_from('<HH', value, 92)
+    at = 96 + 4 * count
+    if at + used != len(value):
+        die('unexpected inode extended-field size')
+    fields = []
+    replaced = 0
+    for i in range(count):
+        kind, flags, length = struct.unpack_from('<BBH', value, 96 + 4 * i)
+        data = value[at:at + length]
+        at += mkapfs.div_up(length, 8) * 8
+        if kind == mkapfs.INO_EXT_TYPE_NAME:
+            data = name.encode('utf-8') + b'\0'
+            replaced += 1
+        fields.append((kind, flags, data))
+    if replaced != 1 or at != len(value):
+        die('invalid inode extended fields')
+    return bytes(fixed) + mkapfs.xfields(fields)
+
+
+def edit_namespace(img, node, volume_sb, path, destination, new_file=None):
+    """Insert the directory records and inodes together in the replacement leaf."""
+    records = {k: node[va:va + vl] for k, _, _, va, vl in node_entries(node)}
+    parent, name, found = resolve_parent(img.vol, path)
+    now = time.time_ns()
+
+    def update_parent(oid, delta):
+        value = bytearray(records[mkapfs.jkey(oid, mkapfs.J_INODE)])
+        nchildren = struct.unpack_from('<i', value, 56)[0] + delta
+        if nchildren < 0:
+            die('inconsistent child count')
+        struct.pack_into('<i', value, 56, nchildren)
+        struct.pack_into('<QQ', value, 24, now, now)
+        records[mkapfs.jkey(oid, mkapfs.J_INODE)] = value
+
+    if destination is None:
+        if found:
+            die('destination name already exists')
+        oid = img.vol.next_obj_id
+        parent_inode = img.vol.inode(parent)
+        if oid < mkapfs.MIN_USER_INO or oid >= apfs.OBJ_ID_MASK or mkapfs.jkey(oid, mkapfs.J_INODE) in records:
+            die('invalid next inode number')
+        if new_file is None:
+            mode, links, dtype, stream = stat.S_IFDIR | 0o755, 0, mkapfs.DT_DIR, None
+            struct.pack_into('<Q', volume_sb, 0xc0, img.vol.num_directories + 1)
+        else:
+            mode, links, dtype = stat.S_IFREG | 0o644, 1, mkapfs.DT_REG
+            size, runs = new_file
+            stream = None
+            if size:
+                allocated = sum(count for _, count in runs) * BS
+                stream = struct.pack('<QQQQQ', size, allocated, 0, 0, 0)
+                records[mkapfs.jkey(oid, mkapfs.J_DSTREAM_ID)] = struct.pack('<I', 1)
+                offset = 0
+                for start, count in runs:
+                    key = mkapfs.jkey(oid, mkapfs.J_FILE_EXTENT) + struct.pack('<Q', offset)
+                    records[key] = struct.pack('<QQQ', count * BS, start, 0)
+                    offset += count * BS
+            struct.pack_into('<Q', volume_sb, 0xb8, img.vol.num_files + 1)
+        key, value = mkapfs.inode_record(oid, parent, mode, parent_inode.owner,
+                                         parent_inode.group, name, links, mkapfs.INODE_NO_RSRC_FORK,
+                                         now, dstream=stream)
+        records[key] = value
+        key, value = mkapfs.directory_record(parent, name, oid, dtype, now)
+        records[key] = value
+        update_parent(parent, 1)
+        struct.pack_into('<Q', volume_sb, 0xb0, oid + 1)
+    else:
+        if not found or found[2] != mkapfs.DT_REG:
+            die('rename requires an existing regular file')
+        oldname, oid, dtype = found
+        if img.vol.inode(oid).nlink != 1:
+            die('rename requires a singly linked file')
+        target, newname, existing = resolve_parent(img.vol, destination)
+        if existing:
+            die('destination already exists')
+        oldkey, _ = mkapfs.directory_record(parent, oldname, oid, dtype, now)
+        newkey, _ = mkapfs.directory_record(target, newname, oid, dtype, now)
+        value = records.pop(oldkey)
+        if target != parent:
+            struct.pack_into('<Q', value, 8, now)
+        records[newkey] = value
+        inode_key = mkapfs.jkey(oid, mkapfs.J_INODE)
+        records[inode_key] = change_inode_name(records[inode_key], target, newname, now)
+        if target != parent:
+            update_parent(parent, -1)
+            update_parent(target, 1)
+        else:
+            update_parent(parent, 0)
+
+    def record_order(record):
+        oid = struct.unpack_from('<Q', record[0])[0] & apfs.OBJ_ID_MASK
+        return oid, mkapfs.Volume.sort_key(record)
+
+    tree = mkapfs.Tree(mkapfs.T_FSTREE, mkapfs.VIRTUAL, tree_flags=mkapfs.BTREE_KV_NONALIGNED)
+    if tree.plan(sorted(records.items(), key=record_order)) != 1:
+        die('directory change needs a tree split')
+    return bytearray(tree.build([0], [img.root_tree_oid])[0])
+
+
+def plan_file_data(img, txn, sm, volume_sb, data):
+    """Allocate data and a new extent-reference root before publishing the inode."""
+    if not data:
+        return [], None
+    blocks = sm.alloc(mkapfs.div_up(len(data), BS))
+    runs = []
+    for block in blocks:
+        if runs and block == runs[-1][0] + runs[-1][1]:
+            runs[-1][1] += 1
+        else:
+            runs.append([block, 1])
+    offset = 0
+    for start, count in runs:
+        size = count * BS
+        txn.put(start, data[offset:offset + size].ljust(size, b'\0'))
+        offset += size
+    txn.note('new file data blocks', len(blocks))
+    old = img.vol.extentref_tree_oid
+    node = txn.read(old)
+    one_node_tree(node, 'extent-reference tree')
+    if not apfs.checksum_ok(node) or apfs.obj_hdr(node)[0] != old:
+        die('invalid extent-reference root')
+    records = [(key, bytes(node[va:va + vl])) for key, _, _, va, vl in node_entries(node)]
+    oid = img.vol.next_obj_id
+    for start, count in runs:
+        records.append((mkapfs.jkey(start, mkapfs.J_EXTENT),
+                        struct.pack('<QQI', count | (mkapfs.KIND_NEW << 60), oid, 1)))
+    records.sort(key=lambda item: struct.unpack('<Q', item[0])[0])
+    tree = mkapfs.Tree(mkapfs.T_BLOCKREF, mkapfs.PHYSICAL,
+                       tree_flags=mkapfs.BTREE_PHYSICAL | mkapfs.BTREE_KV_NONALIGNED)
+    if tree.plan(records) != 1:
+        die('file creation needs an extent-reference tree split')
+    new, = sm.alloc(1)
+    root = bytearray(tree.build([new], [new])[new])
+    seal(root, new, img.xid + 1, mkapfs.PHYSICAL | mkapfs.T_BTREE, mkapfs.T_BLOCKREF)
+    txn.put(new, root)
+    struct.pack_into('<Q', volume_sb, 144, new)
+    struct.pack_into('<Q', volume_sb, 0x58, img.vol.alloc_count + len(blocks))
+    txn.note('extent-reference tree roots')
+    return runs, old
+
+
+def transact(path, file_path, field, stop_after=None, destination=None, file_data=None):
     txn = Txn(path)
+    try:
+        img = Image(path)
+        try:
+            return plan_and_commit(img, txn, file_path, field, stop_after, destination, file_data)
+        finally:
+            img.close()
+    finally:
+        txn.f.close()
+
+
+def plan_and_commit(img, txn, file_path, field, stop_after, destination, file_data):
     xid = img.xid + 1
 
     # -- the record to change
-    oid, _dtype = img.vol.lookup(file_path) or die('%s: no such path' % file_path)
     fs_root = img.vol.omap.lookup(img.root_tree_oid, img.xid)
     fs_node = txn.read(fs_root)
     one_node_tree(fs_node, 'the file-system tree')
-    key = struct.pack('<Q', (mkapfs.J_INODE << 60) | oid)
-    hit = [e for e in node_entries(fs_node) if e[0] == key]
-    if not hit:
-        die('no inode record for %s in the one node of the tree' % file_path)
-    _k, _ko, _kl, v_at, v_len = hit[0]
+    vol_sb = bytearray(img.vol_blk)
+    sm = Spaceman(txn, img)
+    # Older descriptor slots must cease advertising a checkpoint before its
+    # released blocks may be reused. Preserve the latest and its predecessor.
+    for i in range(img.desc_blocks):
+        bno = img.desc_base + i
+        desc = txn.read(bno)
+        if desc[32:36] == b'NXSB' and apfs.checksum_ok(desc) and apfs.obj_hdr(desc)[1] < img.xid - 1:
+            txn.put(bno, bytes(BS))
+    txn.barriers.add(len(txn.pending))
+
+    old_extent_root = None
+    data_blocks = 0
     if field == 'mod_time':
+        oid, _dtype = img.vol.lookup(file_path) or die('%s: no such path' % file_path)
+        key = mkapfs.jkey(oid, mkapfs.J_INODE)
+        hit = [e for e in node_entries(fs_node) if e[0] == key]
+        if len(hit) != 1:
+            die('expected one inode record')
+        v_at = hit[0][3]
         was = struct.unpack_from('<Q', fs_node, v_at + 24)[0]
         struct.pack_into('<Q', fs_node, v_at + 24, was + 1000000000)
+    elif field == 'create':
+        runs, old_extent_root = plan_file_data(img, txn, sm, vol_sb, file_data)
+        data_blocks = sum(count for _, count in runs)
+        fs_node = edit_namespace(img, fs_node, vol_sb, file_path, None, (len(file_data), runs))
+    elif field in ('mkdir', 'rename'):
+        fs_node = edit_namespace(img, fs_node, vol_sb, file_path, destination)
     else:
-        die('this probe changes mod_time, nothing else')
-
-    sm = Spaceman(txn, img)
+        die('unknown transaction operation')
 
     # -- fresh blocks for everything from the record up to the container superblock
     new_fs, new_vol_omap_tree, new_vol_omap, new_vol_sb, new_nx_omap_tree, new_nx_omap = sm.alloc(6)
@@ -377,8 +635,13 @@ def transact(path, file_path, field, stop_after=None):
     txn.note("object-map objects (volume)")
 
     # the volume superblock: a virtual object too
-    vol_sb = bytearray(img.vol_blk)
     struct.pack_into('<Q', vol_sb, 128, new_vol_omap)
+    metadata_blocks = 4 + int(old_extent_root is not None)
+    struct.pack_into('<QQ', vol_sb, 0xe0, img.vol.blocks_alloced + metadata_blocks + data_blocks,
+                     img.vol.blocks_freed + metadata_blocks)
+    stamp = time.time_ns()
+    struct.pack_into('<Q', vol_sb, 0x100, stamp)
+    struct.pack_into('<32sQQ', vol_sb, 0x140, WRITER, stamp, xid)
     seal(vol_sb, img.vol_oid, xid, mkapfs.VIRTUAL | mkapfs.T_FS)
     txn.put(new_vol_sb, bytes(vol_sb))
     txn.note('volume superblocks')
@@ -404,9 +667,10 @@ def transact(path, file_path, field, stop_after=None):
     txn.put(new_nx_omap, bytes(nx_omap))
     txn.note('object-map objects (container)')
 
-    # what the old checkpoint used is given back (see the cheat in the docstring)
-    for b in (fs_root, vo_tree_bno, img.vol_omap_bno, img.vol_bno, nxo_tree_bno, img.nx_omap_bno):
-        sm.free_block(b)
+    sm.freed = [fs_root, vo_tree_bno, img.vol_omap_bno, img.vol_bno, nxo_tree_bno, img.nx_omap_bno]
+
+    if old_extent_root is not None:
+        sm.freed.append(old_extent_root)
 
     # -- the ephemeral objects, copied into the data ring.  They have to lie there in the order
     # the checkpoint map names them and with no gap, starting at the index the superblock gives:
@@ -414,13 +678,15 @@ def transact(path, file_path, field, stop_after=None):
     eph = []
     data_index = img.data_next % img.data_blocks
     data_at = data_index
+    if data_index + sum(size // BS for _, _, size, _, _ in sm.maps) > img.data_blocks:
+        die('ephemeral objects would straddle the data ring')
     for t, st, size, o, paddr in sm.maps:
         if (t & 0xffff) == mkapfs.T_SPACEMAN:
             at, blocks = sm.finish(xid, data_at)
             eph.append((at, t, st, size, o))
             data_at += blocks
             continue
-        blk = txn.read(paddr, size // BS)
+        blk = sm.queue_nodes[o] if st == mkapfs.T_FREE_QUEUE else txn.read(paddr, size // BS)
         at = img.data_base + data_at
         seal(blk, o, xid, t, st)
         txn.put(at, bytes(blk))
@@ -445,6 +711,7 @@ def transact(path, file_path, field, stop_after=None):
                      data_at % img.data_blocks, desc_at, 2)
     struct.pack_into('<II', nx, 144, data_index, data_at - data_index)
     seal(nx, 1, xid, mkapfs.EPHEMERAL | mkapfs.T_NX)
+    txn.barriers.add(len(txn.pending))
     txn.put(img.desc_base + (desc_at + 1) % img.desc_blocks, bytes(nx))
     txn.note('container superblocks (the commit)')
 
@@ -454,33 +721,54 @@ def transact(path, file_path, field, stop_after=None):
     # last and is not part of the commit -- and it is the one block in all of this whose tearing
     # is not harmless, because apfs_nx_open() takes the block size and where the descriptor ring
     # is from it without checking its checksum first.
+    txn.barriers.add(len(txn.pending))
     txn.put(0, bytes(nx))
     txn.note('block zero, the copy a clean unmount leaves (not part of the commit)')
 
-    img.close()
     written = txn.commit(stop_after)
     return xid, txn.touched, written, len(txn.pending), sm
 
 
 def main(argv):
-    if len(argv) < 2:
-        raise SystemExit(__doc__)
-    path, file_path = argv[0], argv[1]
-    field = 'mod_time'
-    stop = None
-    if '--field' in argv:
-        field = argv[argv.index('--field') + 1]
-    if '--stop-after' in argv:
-        stop = int(argv[argv.index('--stop-after') + 1])
-    xid, touched, written, total, sm = transact(path, file_path, field, stop)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('image')
+    parser.add_argument('path')
+    ops = parser.add_mutually_exclusive_group()
+    ops.add_argument('--field', choices=['mod_time'], default='mod_time')
+    ops.add_argument('--mkdir', action='store_true')
+    ops.add_argument('--create-file', metavar='SOURCE', help='create a new regular file from SOURCE')
+    ops.add_argument('--rename-to', metavar='DESTINATION')
+    parser.add_argument('--stop-after', type=int)
+    args = parser.parse_args(argv)
+    field = args.field
+    file_data = None
+    if args.create_file is not None:
+        field = 'create'
+        fd = os.open(args.create_file, os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                parser.error('--create-file requires a regular source file')
+            # The test allocator handles one APFS chunk, at most BS * 8 blocks.
+            limit = min(os.stat(args.image).st_size, BS * 8 * BS)
+            file_data = source.read(limit + 1)
+            if len(file_data) > limit:
+                parser.error('source exceeds the test image capacity')
+    elif args.mkdir:
+        field = 'mkdir'
+    elif args.rename_to is not None:
+        field = 'rename'
+    if args.stop_after is not None and args.stop_after < 0:
+        parser.error('--stop-after requires a non-negative number of writes')
+    path = args.image
+    xid, touched, written, total, sm = transact(path, args.path, field, args.stop_after, args.rename_to, file_data)
     print('%s: transaction %d: %d of %d blocks written%s'
           % (path, xid, written, total, ' (stopped on purpose)' if written < total else ''))
     print('  what one changed record came to:')
     for what in sorted(touched):
         print('    %-50s %d' % (what, touched[what]))
     print('    %-50s %d' % ('blocks allocated', len(sm.allocated) + len(sm.ip_allocated)))
-    print('    %-50s %d' % ('blocks given back', len(sm.freed) + len(sm.ip_freed)))
-    print('    %-50s %s' % ('free queues kept', 'no -- see the cheat in this script'))
+    print('    %-50s %d' % ('blocks queued for later release', len(sm.freed) + len(sm.ip_freed)))
+    print('    %-50s %s' % ('free queues kept', 'main and internal pool'))
     return 0
 
 

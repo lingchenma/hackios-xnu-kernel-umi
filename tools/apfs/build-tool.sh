@@ -39,7 +39,9 @@ if [ -f "$XNUBSD/vfs/vfs_unicode.c" ] && [ -f "$XNUBSD/sys/unicode.h" ]; then
 else
 	echo "build-tool.sh: no bsd/vfs/vfs_unicode.c: names other than plain ASCII are found by reading the directory" >&2
 fi
+host_libs=(-lz -pthread)
+if [ "$(uname -s)" != Darwin ]; then host_libs+=(-lcrypto); fi
 cc -std=c11 -D_DEFAULT_SOURCE -O2 -Wall -Wextra -Wno-unused-parameter -I"$SRC" -I"$HERE" \
 	$TOOL_CFLAGS -o "$OUT" "$HERE/apfs-tool.c" "$SRC/apfs_lib.c" "$SRC/apfs_write.c" "$SRC/apfs_store.c" "$SRC/apfs_zbitmap.c" \
-	"$OBJ/apfs_deflate.o" $UNI -lz -lcrypto -pthread
+	"$OBJ/apfs_deflate.o" $UNI "${host_libs[@]}"
 echo "build-tool.sh: $OUT (from $SRC)"

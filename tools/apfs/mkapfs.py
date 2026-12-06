@@ -68,6 +68,8 @@ PIECE = 65536
 SM_BITMAP_XID_OFF = 0x150               # (apfsprogs' mkapfs: from a test image)
 IP_BM_TX_MULTIPLIER = 16
 IP_BM_INDEX_INVALID = 0xffff
+MAX_VOLUMES = 100
+BLOCKS_PER_VOLUME_SLOT = (512 * 1024 * 1024) // BS
 
 
 def fletcher64(block):
@@ -289,6 +291,22 @@ def xfields(fields):
     return head + descs + data
 
 
+def inode_record(oid, parent, node_mode, uid, gid, name, nchild_or_link, internal, t,
+                 bsd_flags=0, dstream=None, uncompressed=0):
+    fields = [(INO_EXT_TYPE_NAME, XF_DO_NOT_COPY, name.encode('utf-8', 'surrogateescape') + b'\0')]
+    if dstream is not None:
+        fields.append((INO_EXT_TYPE_DSTREAM, XF_SYSTEM_FIELD, dstream))
+    val = struct.pack('<QQQQQQQiIIIIIHHQ', parent, oid, t, t, t, t, internal, nchild_or_link, 0, 0,
+                      bsd_flags, uid, gid, node_mode, 0, uncompressed) + xfields(fields)
+    return jkey(oid, J_INODE), val
+
+
+def directory_record(parent, name, oid, dtype, t):
+    enc = name.encode('utf-8', 'surrogateescape') + b'\0'
+    key = jkey(parent, J_DIR_REC) + struct.pack('<I', (name_hash(name) << 10) | len(enc)) + enc
+    return key, struct.pack('<QQH', oid, t, dtype)
+
+
 class Volume:
     def __init__(self, index, name, root, compress, when, spool=None, plain=()):
         self.spool = spool              # where compressed resource forks wait to be written (a file)
@@ -379,20 +397,14 @@ class Volume:
 
         def inode(oid, parent, node_mode, uid, gid, name, nchild_or_link, internal, bsd_flags=0,
                   dstream=None, uncompressed=0):
-            fields = [(INO_EXT_TYPE_NAME, XF_DO_NOT_COPY, name.encode('utf-8', 'surrogateescape') + b'\0')]
-            if dstream is not None:
-                fields.append((INO_EXT_TYPE_DSTREAM, XF_SYSTEM_FIELD, dstream))
-            val = struct.pack('<QQQQQQQiIIIIIHHQ', parent, oid, t, t, t, t, internal, nchild_or_link, 0, 0,
-                              bsd_flags, uid, gid, node_mode, 0, uncompressed) + xfields(fields)
-            return (jkey(oid, J_INODE), val)
+            return inode_record(oid, parent, node_mode, uid, gid, name, nchild_or_link, internal,
+                                t, bsd_flags, dstream, uncompressed)
 
         def dstream(size, blocks):
             return struct.pack('<QQQQQ', size, blocks * BS, 0, 0, 0)
 
         def drec(parent, name, oid, dtype):
-            enc = name.encode('utf-8', 'surrogateescape') + b'\0'
-            key = jkey(parent, J_DIR_REC) + struct.pack('<I', (name_hash(name) << 10) | len(enc)) + enc
-            return (key, struct.pack('<QQH', oid, t, dtype))
+            return directory_record(parent, name, oid, dtype, t)
 
         def xattr(oid, name, flags, data):
             enc = name.encode() + b'\0'
@@ -592,7 +604,9 @@ class Container:
         checkpoint areas and of the space manager, which come before everything else."""
         for v in self.vols:
             v.collect()
-        guess = 1024
+        # nx_max_file_systems rounds the container size up to the next 512 MiB.
+        # Reserve enough logical space for every requested volume slot.
+        guess = max(1024, (len(self.vols) - 1) * BLOCKS_PER_VOLUME_SLOT + 1)
         while True:
             total = self._layout(guess)
             if total + self.slack <= guess:
@@ -616,7 +630,8 @@ class Container:
         self.bm_free_next_off = self.bm_addr_off + div_up(2 * self.ip_bm_size, 8) * 8
         self.cib_addr_off = self.bm_free_next_off + self.ip_bmap_blocks * 2
         entries = self.cabs if self.cabs > 1 else self.cibs
-        self.sm_size = div_up(entries * 8 + self.cib_addr_off, BS) * BS
+        self.tier2_addr_off = self.cib_addr_off + entries * 8
+        self.sm_size = div_up(self.tier2_addr_off, BS) * BS
         self.sm_blocks = self.sm_size // BS
 
         self.desc_base = 1
@@ -808,6 +823,9 @@ class Container:
         struct.pack_into('<IIII', sm, 32, BS, bpc, self.chunks_per_cib, self.cibs_per_cab)
         struct.pack_into('<QQIIQIIQ', sm, 48, bc, self.chunks, self.cibs, self.cabs, free_total,
                          self.cib_addr_off, 0, 0)
+        # Even with no Fusion tier, its empty address array starts just after
+        # the main device's addresses. Apple's mount checks this offset.
+        struct.pack_into('<I', sm, 96 + 32, self.tier2_addr_off)
         struct.pack_into('<IIQIIQQQQ', sm, 144, 0, IP_BM_TX_MULTIPLIER, self.ip_blocks, self.ip_bm_size,
                          self.ip_bmap_blocks, self.ip_bm_base, self.ip_base, 0, 0)
         struct.pack_into('<QQQHHIQ', sm, 200, 0, self.ipfq_oid, 0, ip_fq_node_limit(self.chunks), 0, 0, 0)
@@ -856,7 +874,7 @@ class Container:
         struct.pack_into('<IIQQIIIIII', nx, 104, self.desc_blocks, self.data_blocks, self.desc_base, self.data_base,
                          2, self.eph_blocks, 0, 2, 0, self.eph_blocks)
         struct.pack_into('<QQQII', nx, 152, self.sm_oid, self.nx_omap_bno, self.reaper_oid, 0,
-                         min(100, div_up(bc * BS, 512 * 1024 * 1024)))
+                         min(MAX_VOLUMES, div_up(bc, BLOCKS_PER_VOLUME_SLOT)))
         for i, v in enumerate(self.vols):
             struct.pack_into('<Q', nx, 184 + 8 * i, v.oid)
         min_blocks = main_fq_node_limit(bc) if bc * BS < 128 * 1024 * 1024 else 8
@@ -909,6 +927,8 @@ def main():
     ap.add_argument('--slack', type=int, default=256, help='free blocks to leave (at least)')
     ap.add_argument('volumes', nargs='+', help='NAME=DIR[,manifest=FILE]')
     args = ap.parse_args()
+    if len(args.volumes) > MAX_VOLUMES:
+        ap.error(f'an APFS container supports at most {MAX_VOLUMES} volumes')
     vols = []
     spool = open(args.output + '.spool', 'w+b') if args.compress else None
     for i, spec in enumerate(args.volumes):

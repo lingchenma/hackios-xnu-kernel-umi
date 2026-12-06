@@ -40,6 +40,7 @@ echo "== 1. apfs_format.h ($HDR_DIR) against the offsets apfs.py reads at"
 cc -std=c11 -Wall -Wextra -I"$HDR_DIR" -o "$TMP/fmt_check" "$HERE/fmt_check.c" || exit 1
 "$TMP/fmt_check" > "$TMP/fmt.txt" || exit 1
 python3 "$HERE/test_format.py" "$TMP/fmt.txt" || fail=1
+python3 "$HERE/test_volume_count.py" || fail=1
 echo
 
 echo "== 1b. hole handling, on made-up extent lists (the image has no sparse file)"
@@ -47,9 +48,12 @@ python3 "$HERE/test_sparse.py" || fail=1
 echo
 
 echo "== 1c. the C that reads file contents without the lock, on made-up runs (holes, ends inside blocks)"
+fetch_libs=(-lz -pthread)
+if [ "$(uname -s)" != Darwin ]; then fetch_libs+=(-lcrypto); fi
 if cc -std=c11 -O2 -w -I"$HERE/host-shim" -c -o "$TMP/deflate.o" "$HDR_DIR/apfs_deflate.c" &&
 	cc -std=c11 -D_DEFAULT_SOURCE -O1 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function \
-	-I"$HDR_DIR" -o "$TMP/test_fetch" "$HERE/test_fetch.c" "$TMP/deflate.o" -lz -pthread; then
+	-I"$HDR_DIR" -o "$TMP/test_fetch" "$HERE/test_fetch.c" "$HDR_DIR/apfs_zbitmap.c" \
+	"$TMP/deflate.o" "${fetch_libs[@]}"; then
 	"$TMP/test_fetch" || fail=1
 else
 	echo "   would not build"
