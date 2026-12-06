@@ -50,6 +50,15 @@ The daily image (`04fb9bd3…`) and the boot-menu image on the boot partition
 (`0bb824a6…`) were rebuilt with them; the previous pair is kept in
 `$profile/daily/pre-install-fix/`.
 
+When `bsd/miscfs/apfs` changes in the incremental kernel tree
+(`$profile/battery-kernel/xnu`), touch `bsd/miscfs/apfs/*.[ch]` before
+`xnu-build.sh`. The first `install-fix` build recompiled only `apfs_lib.o`,
+`apfs_write.o`, `apfs_vnops.o` and `apfs_store.o`. It missed
+`apfs_vfsops.o`, which returns `f_uuid`, and the two `hakios.*` files that
+include `apfs_lib.h`, so the resulting kernel still had the old behaviour.
+The flashed `install-fix.macho` (`bffd51eb…`) was built after the touch;
+that build recompiled all ten objects.
+
 `UMI_ARCHIVE` is the directory containing the pinned UMI build inputs. The
 daily build uses the existing file-picker indices and omits the one-time
 migration. The earlier index-maintenance boot kept USB with the loader for
