@@ -289,6 +289,7 @@ struct apfs_vol {
 	struct apfs_nx   *nx;
 	uint32_t          index;
 	apfs_oid_t        oid;
+	uint8_t           uuid[16];
 	uint64_t          incompat;
 	uint64_t          fs_flags;
 	uint16_t          role;

@@ -29,6 +29,8 @@
 #include "libzbitmap/libzbitmap.h"
 #ifdef KERNEL
 #include <libkern/crypto/sha2.h>
+#elif defined(__APPLE__)
+#include <CommonCrypto/CommonDigest.h>
 #else
 #include <openssl/sha.h>
 #endif
@@ -664,6 +666,9 @@ apfs_sha256(const uint8_t *data, size_t len, uint8_t out[32])
 	SHA256_Init(&c);
 	SHA256_Update(&c, data, len);
 	SHA256_Final(out, &c);
+#elif defined(__APPLE__)
+	/* The input is one APFS metadata block (at most 64 KiB). */
+	CC_SHA256(data, (CC_LONG)len, out);
 #else
 	SHA256(data, len, out);
 #endif
@@ -1211,6 +1216,7 @@ apfs_vol_open(struct apfs_nx *nx, uint32_t index, struct apfs_vol *vol)
 	vol->num_dirs = le64(blk + 192);
 	vol->num_symlinks = le64(blk + 200);
 	vol->num_snapshots = le64(blk + 216);
+	memcpy(vol->uuid, blk + offsetof(struct apfs_superblock, apfs_vol_uuid), sizeof(vol->uuid));
 	vol->integrity_meta_oid = le64(blk + 1024);
 	vol->fs_flags = le64(blk + 264);
 	memcpy(vol->name, blk + 704, APFS_VOLNAME_LEN);

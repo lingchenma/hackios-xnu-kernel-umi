@@ -276,6 +276,14 @@ open_image(const char *path, struct apfs_nx *nx, struct apfs_vol *vol)
 
 /* ---- info ---- */
 
+static void
+print_uuid(const uint8_t u[16])
+{
+	for (int i = 0; i < 16; i++) {
+		printf("%02x%s", u[i], (i == 3 || i == 5 || i == 7 || i == 9) ? "-" : "");
+	}
+}
+
 static int
 cmd_info(const char *path)
 {
@@ -303,6 +311,10 @@ cmd_info(const char *path)
 		    v.alloc_count);
 		printf("       tree: %" PRIu64 " records in %" PRIu64 " nodes, flags 0x%x\n",
 		    v.tree.key_count, v.tree.node_count, v.tree.flags);
+		/* what the kernel reports as the mount's f_uuid (apfs_vfs_getattr) */
+		printf("       uuid ");
+		print_uuid(v.uuid);
+		printf("\n");
 	}
 	printf("  blocks read %" PRIu64 ", cache hits %" PRIu64 "\n", nx.reads, nx.hits);
 	apfs_nx_close(&nx);

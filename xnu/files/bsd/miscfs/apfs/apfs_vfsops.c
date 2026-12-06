@@ -1432,7 +1432,7 @@ apfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
 		VFSATTR_SET_SUPPORTED(fsap, f_vol_name);
 	}
 	if (VFSATTR_IS_ACTIVE(fsap, f_uuid)) {
-		memcpy(fsap->f_uuid, am->am_nx.uuid, sizeof(fsap->f_uuid));
+		memcpy(fsap->f_uuid, am->am_vol.uuid, sizeof(fsap->f_uuid));
 		VFSATTR_SET_SUPPORTED(fsap, f_uuid);
 	}
 	return 0;
