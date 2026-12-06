@@ -22,10 +22,12 @@
  * Second, the Local Storage extension (LocalStorageFileProvider) and fileproviderd query APFS-only
  * file controls ('J' group, e.g. ffsctl(fd, _IOR('J', 71, uint64_t)) for a file's purgeable flags).
  * They accept ENOTSUP or EPERM as "not available here", but HFS answers ENOTTY, which the
- * extension treats as fatal: building the root item failed (itemForItemID, FP -1005), so Files
- * showed "On My iPhone" without "New Folder" and Save to Files kept "Save" greyed out. The
- * interposed fsctl/ffsctl below turn exactly that answer (a 'J' command, ENOTTY, on the HFS
- * /private/var) into ENOTSUP; every other result is passed through unchanged.
+ * extension treats as fatal. The interposed fsctl/ffsctl below turn exactly that answer (a 'J'
+ * command, ENOTTY, on the HFS /private/var) into ENOTSUP; every other result is passed through
+ * unchanged. dyld applies the interposing to the cache's GOT slots as well. The wrappers reach the
+ * real calls through the libsystem_kernel syscall stubs, checked word for word: dlsym would answer
+ * with the interposed wrapper itself, and a wrapper forwarding to itself recursed until fileproviderd
+ * ran out of stack (an earlier fcntl/ioctl watcher did exactly that once Local Storage was in use).
  *
  * Third, the cause of the FP -1005 (traced on the device): FileProvider's fpfs_fgetfileattrs first asks
  * fpfs_fget_parent_syncroot for the item's sync-root ancestor, ffsctl(fd, _IOR('J', 74, uint64_t)), and
@@ -45,8 +47,6 @@
 #include <stdlib.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <stdarg.h>
-#include <sys/ioctl.h>
 #include <sys/ioccom.h>
 #include <sys/mount.h>
 #include <unistd.h>
@@ -58,8 +58,6 @@ extern const void *_dyld_get_shared_cache_range(size_t *length);
 static uintptr_t slide;
 static int (*real_ffsctl)(int, unsigned long, void *, unsigned int);
 static int (*real_fsctl)(const char *, unsigned long, void *, unsigned int);
-static int (*real_fcntl)(int, int, ...);
-static int (*real_ioctl)(int, unsigned long, ...);
 
 static int
 var_hfs(const struct statfs *sfs)
@@ -134,43 +132,10 @@ umi_fsctl(const char *path, unsigned long cmd, void *data, unsigned int options)
 	return ret;
 }
 
-/* fcntl and ioctl: only watched (an ENOTTY is logged with its caller), never changed. */
-static int
-umi_fcntl(int fd, int cmd, ...)
-{
-	uintptr_t ra = (uintptr_t)__builtin_return_address(0);
-	va_list ap;
-	va_start(ap, cmd);
-	void *arg = va_arg(ap, void *);
-	va_end(ap);
-	int ret = real_fcntl ? real_fcntl(fd, cmd, arg) : fcntl(fd, cmd, arg);
-	if (ret == -1 && errno == ENOTTY) {
-		note_enotty("fcntl", (unsigned long)cmd, 0, ra);
-	}
-	return ret;
-}
-
-static int
-umi_ioctl(int fd, unsigned long cmd, ...)
-{
-	uintptr_t ra = (uintptr_t)__builtin_return_address(0);
-	va_list ap;
-	va_start(ap, cmd);
-	void *arg = va_arg(ap, void *);
-	va_end(ap);
-	int ret = real_ioctl ? real_ioctl(fd, cmd, arg) : ioctl(fd, cmd, arg);
-	if (ret == -1 && errno == ENOTTY && cmd != TIOCGWINSZ) {
-		note_enotty("ioctl", cmd, 0, ra);
-	}
-	return ret;
-}
-
 __attribute__((used, section("__DATA,__interpose")))
 static const struct { const void *replacement, *original; } umi_interpose[] = {
 	{ (const void *)umi_ffsctl, (const void *)ffsctl },
 	{ (const void *)umi_fsctl, (const void *)fsctl },
-	{ (const void *)umi_fcntl, (const void *)fcntl },
-	{ (const void *)umi_ioctl, (const void *)ioctl },
 };
 
 /* One uniqued GOT slot of the 20F66 cache (unslid address), checked to hold `name`, pointed at `wrapper`. */
@@ -250,6 +215,7 @@ check_code_matches(void)
  */
 #define ISLAND_FFSCTL           0x1a25742b8UL
 #define FFSCTL_STUB             0x1c1857f88UL
+#define FSCTL_STUB              0x1c185b760UL
 
 static kern_return_t
 trap_vm_protect(mach_port_t task, uintptr_t addr, uintptr_t size, int prot)
@@ -311,10 +277,6 @@ install_ffsctl_island(void)
 	os_log(OS_LOG_DEFAULT, "UMI FileProvider: ffsctl island now reaches the sync-root answer");
 }
 
-#define GOT_FFSCTL              0x1daddae00UL
-#define GOT_FSCTL               0x1daddaf90UL
-#define GOT_FCNTL               0x1daddad80UL
-#define GOT_IOCTL               0x1daddb3d8UL
 
 static void
 install_strcasecmp_hook(void)
@@ -346,23 +308,23 @@ umi_fileprovider_init(void)
 	}
 	slide = (uintptr_t)cache - CACHE_BASE;
 	os_log(OS_LOG_DEFAULT, "UMI FileProvider: loaded into %{public}s", name);
-	/* the calls made from inside the cache (FileProvider, FileProviderDaemon) go through these slots */
-	/* dlsym answers with this library's interposed umi_ffsctl, so the forward target is the syscall stub
-	 * itself (20F66 unslid 0x1c1857f88: mov x16, #245; svc #0x80; b.lo ...), checked word for word */
+	/* the syscall stubs (20F66: mov x16, #245 / #242; svc #0x80; b.lo ...), checked word for word;
+	 * if they differ the wrappers fall back to calling ffsctl/fsctl from this library, which dyld
+	 * does not interpose */
 	static const uint32_t ffsctl_stub[4] = { 0xd2801eb0, 0xd4001001, 0x540000e3, 0xa9bf7bfd };
+	static const uint32_t fsctl_stub[4] = { 0xd2801e50, 0xd4001001, 0x540000e3, 0xa9bf7bfd };
 	const uint32_t *stub = (const uint32_t *)(FFSCTL_STUB + slide);
 	if (memcmp(stub, ffsctl_stub, sizeof(ffsctl_stub)) == 0) {
 		real_ffsctl = (int (*)(int, unsigned long, void *, unsigned int))(uintptr_t)stub;
 	} else {
 		os_log(OS_LOG_DEFAULT, "UMI FileProvider: ffsctl stub not as expected");
 	}
-	real_fsctl = (int (*)(const char *, unsigned long, void *, unsigned int))dlsym(RTLD_DEFAULT, "fsctl");
-	real_fcntl = (int (*)(int, int, ...))dlsym(RTLD_DEFAULT, "fcntl");
-	real_ioctl = (int (*)(int, unsigned long, ...))dlsym(RTLD_DEFAULT, "ioctl");
-	patch_got(GOT_FFSCTL, "ffsctl", (void *)umi_ffsctl);
-	patch_got(GOT_FSCTL, "fsctl", (void *)umi_fsctl);
-	patch_got(GOT_FCNTL, "fcntl", (void *)umi_fcntl);
-	patch_got(GOT_IOCTL, "ioctl", (void *)umi_ioctl);
+	stub = (const uint32_t *)(FSCTL_STUB + slide);
+	if (memcmp(stub, fsctl_stub, sizeof(fsctl_stub)) == 0) {
+		real_fsctl = (int (*)(const char *, unsigned long, void *, unsigned int))(uintptr_t)stub;
+	} else {
+		os_log(OS_LOG_DEFAULT, "UMI FileProvider: fsctl stub not as expected");
+	}
 	install_ffsctl_island();
 	if (daemon) {
 		install_strcasecmp_hook();

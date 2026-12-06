@@ -7,7 +7,8 @@ Diagnostic library used on 2026-12-06 to find the FP -1005 behind "On My iPhone"
 - `gen.py` reads the 20F66 `LocalStorageFileProvider` fixups with `dyld_info` and writes
   `trace_table.h` and `trace_thunks.s` (one thunk per wrapped GOT slot).
 - `trace.c`: in the extension, logs failing file-system imports (unslid return address, path, errno
-  before/after), every syscall failing with ENOTTY (replaced `cerror`, with backtrace), and crashes; in
+  before/after), every syscall failing with ENOTTY (replaced `cerror`, with backtrace); in both processes, crashes through a task exception port served by its own thread
+  (works when the faulting thread has run out of stack); in
   the extension and `fileproviderd`, makes `os_log` arguments public.
 - `trace_common.s`: the shared thunk body (arguments, stack and indirect-result register untouched,
   return address kept in a per-thread side stack) and the `cerror` entry points.

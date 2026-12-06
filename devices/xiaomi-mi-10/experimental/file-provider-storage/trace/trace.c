@@ -327,41 +327,141 @@ patch_cerror(void)
 	return 1;
 }
 
-/* a crash in the extension is reported with its pc / lr / address before the normal crash */
-static void
-fault(int sig, siginfo_t *info, void *uap)
+/* ---- crashes: a task exception port, served by its own thread ----
+ * A signal handler cannot run when the faulting thread has overflowed its stack (the kernel then turns
+ * the SIGBUS into SIGILL, which is what fileproviderd showed), so the exception is taken at the Mach
+ * level instead: the crashed thread's registers and frame chain are logged, then KERN_FAILURE is
+ * answered so the kernel goes on to the host handler and the usual signal. */
+
+#include <mach/exception_types.h>
+#include <mach/ndr.h>
+#include <mach/thread_status.h>
+
+static mach_port_t exc_port;
+
+static int
+peek(uintptr_t a, void *out, size_t n)
 {
-	ucontext_t *uc = (ucontext_t *)uap;
-	char bt[8][96];
-	where((uintptr_t)uc->uc_mcontext->__ss.__pc, bt[0], sizeof(bt[0]));
-	where((uintptr_t)uc->uc_mcontext->__ss.__lr, bt[1], sizeof(bt[1]));
-	uintptr_t *frame = (uintptr_t *)uc->uc_mcontext->__ss.__fp;
-	unsigned n = 2;
-	for (; n < 8 && frame != NULL && readable((uintptr_t)frame) && ((uintptr_t)frame & 7) == 0; n++) {
-		where(frame[1], bt[n], sizeof(bt[n]));
-		frame = (uintptr_t *)frame[0];
+	vm_size_t got = 0;
+	return vm_read_overwrite(mach_task_self(), (vm_address_t)a, n, (vm_address_t)out, &got) == KERN_SUCCESS && got == n;
+}
+
+static void *
+exception_thread(void *arg)
+{
+	(void)arg;
+	for (unsigned served = 0;; served++) {
+		struct {
+			mach_msg_header_t head;
+			mach_msg_body_t body;
+			mach_msg_port_descriptor_t thread, task;
+			NDR_record_t ndr;
+			exception_type_t exception;
+			mach_msg_type_number_t code_count;
+			int64_t code[2];
+			char trailer[512];
+		} req;
+		memset(&req, 0, sizeof(req));
+		if (mach_msg(&req.head, MACH_RCV_MSG | MACH_RCV_LARGE, 0, sizeof(req), exc_port, MACH_MSG_TIMEOUT_NONE,
+		    MACH_PORT_NULL) != MACH_MSG_SUCCESS) {
+			continue;
+		}
+		mach_port_t thread = req.thread.name;
+		arm_thread_state64_t ts;
+		arm_exception_state64_t es;
+		mach_msg_type_number_t n1 = ARM_THREAD_STATE64_COUNT, n2 = ARM_EXCEPTION_STATE64_COUNT;
+		memset(&ts, 0, sizeof(ts));
+		memset(&es, 0, sizeof(es));
+		thread_get_state(thread, ARM_THREAD_STATE64, (thread_state_t)&ts, &n1);
+		thread_get_state(thread, ARM_EXCEPTION_STATE64, (thread_state_t)&es, &n2);
+		if (served < 6) {
+			char bt[24][96];
+			where((uintptr_t)ts.__pc, bt[0], sizeof(bt[0]));
+			where((uintptr_t)ts.__lr, bt[1], sizeof(bt[1]));
+			unsigned n = 2;
+			uintptr_t fp = (uintptr_t)ts.__fp;
+			for (; n < 24 && fp != 0 && (fp & 7) == 0; n++) {
+				uintptr_t rec[2];
+				if (!peek(fp, rec, sizeof(rec))) {
+					break;
+				}
+				where(rec[1], bt[n], sizeof(bt[n]));
+				fp = rec[0];
+			}
+			for (unsigned i = n; i < 24; i++) {
+				bt[i][0] = 0;
+			}
+			os_log_fault(OS_LOG_DEFAULT, "UMI trace: exception %d codes %#llx %#llx far %#llx esr %#x sp %#llx fp %#llx depth>=%u",
+			    req.exception, (unsigned long long)req.code[0], (unsigned long long)req.code[1],
+			    (unsigned long long)es.__far, es.__esr, (unsigned long long)ts.__sp, (unsigned long long)ts.__fp, n);
+			for (unsigned i = 0; i < 24; i += 6) {
+				os_log_fault(OS_LOG_DEFAULT, "UMI trace: bt[%u..] %{public}s < %{public}s < %{public}s < %{public}s < %{public}s < %{public}s",
+				    i, bt[i], bt[i + 1], bt[i + 2], bt[i + 3], bt[i + 4], bt[i + 5]);
+			}
+			/* deeper part of the chain, for recursion: frames 200.. */
+			for (unsigned skip = 24; skip < 200 && fp != 0 && (fp & 7) == 0; skip++) {
+				uintptr_t rec[2];
+				if (!peek(fp, rec, sizeof(rec))) {
+					fp = 0;
+					break;
+				}
+				fp = rec[0];
+			}
+			if (fp != 0) {
+				char deep[6][96];
+				unsigned k = 0;
+				for (; k < 6 && fp != 0 && (fp & 7) == 0; k++) {
+					uintptr_t rec[2];
+					if (!peek(fp, rec, sizeof(rec))) {
+						break;
+					}
+					where(rec[1], deep[k], sizeof(deep[k]));
+					fp = rec[0];
+				}
+				for (unsigned i = k; i < 6; i++) {
+					deep[i][0] = 0;
+				}
+				os_log_fault(OS_LOG_DEFAULT, "UMI trace: bt[200..] %{public}s < %{public}s < %{public}s < %{public}s < %{public}s < %{public}s",
+				    deep[0], deep[1], deep[2], deep[3], deep[4], deep[5]);
+			}
+			usleep(300000);
+		}
+		struct {
+			mach_msg_header_t head;
+			NDR_record_t ndr;
+			kern_return_t ret;
+		} rep;
+		memset(&rep, 0, sizeof(rep));
+		rep.head.msgh_bits = MACH_MSGH_BITS(MACH_MSGH_BITS_REMOTE(req.head.msgh_bits), 0);
+		rep.head.msgh_size = sizeof(rep);
+		rep.head.msgh_remote_port = req.head.msgh_remote_port;
+		rep.head.msgh_id = req.head.msgh_id + 100;
+		rep.ndr = NDR_record;
+		rep.ret = KERN_FAILURE;
+		mach_msg(&rep.head, MACH_SEND_MSG, sizeof(rep), 0, MACH_PORT_NULL, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
+		mach_port_deallocate(mach_task_self(), thread);
+		mach_port_deallocate(mach_task_self(), req.task.name);
 	}
-	for (unsigned i = n; i < 8; i++) {
-		bt[i][0] = 0;
-	}
-	os_log_fault(OS_LOG_DEFAULT, "UMI trace: signal %d code %d addr %p far %#llx esr %#x at %{public}s lr %{public}s < %{public}s < %{public}s < %{public}s < %{public}s < %{public}s < %{public}s",
-	    sig, info->si_code, info->si_addr, (unsigned long long)uc->uc_mcontext->__es.__far, uc->uc_mcontext->__es.__esr,
-	    bt[0], bt[1], bt[2], bt[3], bt[4], bt[5], bt[6], bt[7]);
-	usleep(200000);
+	return NULL;
 }
 
 static void
 catch_faults(void)
 {
-	struct sigaction sa;
-	memset(&sa, 0, sizeof(sa));
-	sa.sa_sigaction = fault;
-	sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
-	sigaction(SIGBUS, &sa, NULL);
-	sigaction(SIGSEGV, &sa, NULL);
-	sigaction(SIGILL, &sa, NULL);
-	sigaction(SIGTRAP, &sa, NULL);
-	sigaction(SIGABRT, &sa, NULL);
+	mach_port_t self = mach_task_self();
+	if (mach_port_allocate(self, MACH_PORT_RIGHT_RECEIVE, &exc_port) != KERN_SUCCESS ||
+	    mach_port_insert_right(self, exc_port, exc_port, MACH_MSG_TYPE_MAKE_SEND) != KERN_SUCCESS) {
+		return;
+	}
+	pthread_t t;
+	if (pthread_create(&t, NULL, exception_thread, NULL) != 0) {
+		return;
+	}
+	pthread_detach(t);
+	kern_return_t kr = task_set_exception_ports(self, EXC_MASK_BAD_ACCESS | EXC_MASK_BAD_INSTRUCTION |
+	    EXC_MASK_ARITHMETIC | EXC_MASK_BREAKPOINT | EXC_MASK_GUARD, exc_port,
+	    (exception_behavior_t)(EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES), THREAD_STATE_NONE);
+	os_log(OS_LOG_DEFAULT, "UMI trace: exception port in %{public}s: %d", getprogname(), kr);
 }
 
 __attribute__((constructor(200)))

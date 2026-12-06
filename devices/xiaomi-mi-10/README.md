@@ -125,7 +125,7 @@ The previous UMI kernel and userland history is retained by the integration merg
 
 ## 系统文件选择器 · 2026-11-29
 
-**日常 iOS 已能打开文件选择器。「在我的 iPhone 上」的两个根因已在隔离测试中修复（12 月 6 日，日常镜像尚未加入，`fileproviderd` 崩溃待查，见本节末尾）。** 实机隔离日志已确认，首次解锁后，`fileproviderd` 加载用户的 File Provider 资料库时，因日常数据卷为 HFS 而跳过该卷。此前在原有 HFS 数据卷上，先将两份旧索引备份到 Mac。迁移后，手机保留的两份原件与 Mac 备份的 SHA-256 逐一匹配。iOS 重新生成了 `SystemDataOnly` 和普通索引，两份文件的 inode 均已改变。用户解锁后再次点开「Install IPA File」，「浏览」页面正常打开。
+**日常 iOS 已能打开文件选择器。「在我的 iPhone 上」已在隔离测试中可浏览、新建文件夹和存储照片（12 月 6 日，日常镜像尚未加入，见本节末尾）。** 实机隔离日志已确认，首次解锁后，`fileproviderd` 加载用户的 File Provider 资料库时，因日常数据卷为 HFS 而跳过该卷。此前在原有 HFS 数据卷上，先将两份旧索引备份到 Mac。迁移后，手机保留的两份原件与 Mac 备份的 SHA-256 逐一匹配。iOS 重新生成了 `SystemDataOnly` 和普通索引，两份文件的 inode 均已改变。用户解锁后再次点开「Install IPA File」，「浏览」页面正常打开。
 
 2026-11-29 原生 USB 接管后的实机截图显示，「浏览」只列出标签，缺少「位置」和「在我的 iPhone 上」。Mac 已从普通 AFC 的 `/Downloads` 回读一个 7,901 字节的测试 IPA，并与原文件逐字节比对通过。AFC 的媒体目录和文件选择器是两个不同的访问入口。手机 UFS 系统镜像包含 `fileproviderd`、本地存储扩展和「文件」App 的主程序，实机日志也记录了 `fileproviderd` 进程活动。当前验收尚未覆盖在选择器中选中该 IPA。
 
@@ -189,7 +189,9 @@ Mac 构建的同源 APFS 读取器可以枚举两个卷。主机测试校验了 
 
 [umi_fileprovider.c](overlays/userland/src/umi_fileprovider.c) 现把这个分支岛改指 `umi_ffsctl`。在 HFS `/private/var` 上，同步根的两个查询（`'J'` 74 父级、`'J'` 72 本身）返回 0，即「没有同步根」，与 APFS 上不含同步根的目录树结果相同；其余 `'J'` 命令仍把 `ENOTTY` 改报 `ENOTSUP`。分支岛所在页和 `cerror` 所在页都同时存放其他正在使用的代码（`cerror` 页里还有 `mach_vm_protect` 本身），改页期间不能执行该页代码，所以改写时直接发出 `mach_vm_protect` 陷阱（-14），只用普通写入，刷新指令缓存的函数位于 `libsystem_platform`。第一版诊断库用 `vm_protect` 改写 `cerror` 页，扩展因此在加载后立即 SIGBUS。`dlsym("ffsctl")` 会返回本库被 interpose 的 `umi_ffsctl` 自身，所以转发目标改为逐字核对过的桩地址。14:33 的写时复制隔离启动（物理盘只读）中，扩展对 `0x40084a4a` 得到「无同步根」，不再出现 `-1005`。用户在「在我的 iPhone 上」新建了「未命名文件夹」，并从照片把 `IMG_0004.PNG` 存入该位置。
 
-**仍待解决。** 本地存储正常工作后，`fileproviderd` 每 5–15 秒以 SIGBUS 退出并由 launchd 重启（同一次启动中 5 次）。尚不确定原因是本库的改写，还是此前因 `-1005` 未运行到的代码路径。已给 `fileproviderd` 加入故障处理器，记录 pc、lr、故障地址和回溯，对应的隔离镜像已构建，尚未上机。另外，`fpfs_pkg_enable_dirstat`（`0x80084a02`）和 `fpfs_pkg_dirstat`（`0xc0284a20`）在 HFS 上得到 `ENOTSUP`，扩展对 `.ipa` 等条目仍记一条 `[45: Operation not supported]`，未影响浏览和写入。确认无崩溃后再加入日常镜像，并验收「Install IPA File」能选择下载项中的测试 IPA。日常镜像目前未包含此库。诊断库与生成脚本在 [file-provider-storage/trace](experimental/file-provider-storage/trace/)。
+**`fileproviderd` 崩溃已修复。** 本地存储开始工作后，`fileproviderd` 每 5–15 秒以 SIGBUS 退出并由 launchd 重启。加上信号处理器后退出信号变为 SIGILL，说明故障线程的栈已耗尽，内核无法投递信号。改用任务级 Mach 异常端口，由独立线程读取故障线程的寄存器和帧链：九次崩溃的回溯都是本库 `umi_fcntl` 调用自身（栈深超过 200 层，故障地址紧贴栈底）。原因是该库通过 `dlsym("fcntl")` 取「原函数」，而 dyld 对被 interpose 的符号返回本库的包装函数；本地存储启用后，`fileproviderd` 才开始经过这个包装调用 `fcntl`。修正后删除只用于记录的 `fcntl`/`ioctl` 包装，`ffsctl`、`fsctl` 改为调用逐字核对过的 `libsystem_kernel` 系统调用桩（`0x1c1857f88`、`0x1c185b760`）。dyld 已对缓存的 GOT 槽应用 interpose，原先的 GOT 改写一并删除。15:42 的写时复制隔离启动中，`fileproviderd` 在约 6 分钟内没有崩溃，全程为同一进程。用户新建了文件夹 `yyy`，并从照片把 `IMG_0005.PNG` 存入其中。剩下的两条 `-1005` 来自未登录的 iCloud Drive（`clouddocs/root`），与本地存储无关。
+
+**仍待解决。** `fpfs_pkg_enable_dirstat`（`0x80084a02`）和 `fpfs_pkg_dirstat`（`0xc0284a20`）在 HFS 上得到 `ENOTSUP`，扩展对 `.ipa` 等条目仍记一条 `[45: Operation not supported]`，未影响浏览和写入。确认无崩溃后再加入日常镜像，并验收「Install IPA File」能选择下载项中的测试 IPA。日常镜像目前未包含此库。诊断库与生成脚本在 [file-provider-storage/trace](experimental/file-provider-storage/trace/)。
 
 修复前，同一入口提示「找不到请求的 app 扩展」。此前 `cap7` 的点按日志记录了 `UIDocumentPickerViewController` 在呈现远程视图时弹出警告。修复前的诊断在手机上读取扩展文件，并以 `mobile` 身份按标识符查询了 5 轮，每轮均得到下表结果。
 
