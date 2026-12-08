@@ -295,6 +295,33 @@ def make_helper(full, paired, tmp, check_tools, sdk, crash_reports=False, inspec
     inject_text = inject_conf.read_text()
     if fileprovider_line not in inject_text:
         inject_conf.write_text(inject_text + fileprovider_line)
+    # Rotating on-disk runtime logger (2 MiB/file, keep 5 newest, mirrored to Files -> On My iPhone -> Logs).
+    runtime_log = 'bin/umi-runtime-log'
+    require(runtime_log not in records, 'archived helper already has umi-runtime-log')
+    subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64-apple-ios16.5',
+                    '-miphoneos-version-min=16.5', '-isysroot', sdk, '-Wall', '-Wextra', '-Werror',
+                    '-O2', '-fobjc-arc', '-framework', 'Foundation',
+                    sources / 'umi_runtime_log.m', '-o', dest / runtime_log], check=True)
+    log_ent = tmp / 'umi-runtime-log.entitlements.plist'
+    log_ent.write_bytes(plistlib.dumps({
+        'com.apple.private.logging.stream': True,
+        'com.apple.private.logging.diagnostic': True,
+    }))
+    subprocess.run(['codesign', '-f', '-s', '-', '--entitlements', str(log_ent),
+                    str(dest / runtime_log)], check=True)
+    records[runtime_log] = (f'100755\t0\t0\t{runtime_log}', dest, stat.S_IFREG | 0o755, [])
+    runtime_log_job = 'LaunchDaemons/com.hakios.umi-runtime-log.plist'
+    require(runtime_log_job not in records, 'archived helper already has umi-runtime-log job')
+    (dest / runtime_log_job).write_bytes(plistlib.dumps({
+        'Label': 'com.hakios.umi-runtime-log',
+        'ProgramArguments': ['/redwood/' + runtime_log],
+        'UserName': 'root',
+        'RunAtLoad': True,
+        'KeepAlive': True,
+        'ProcessType': 'Background',
+        'LowPriorityIO': True,
+    }))
+    records[runtime_log_job] = (f'100644\t0\t0\t{runtime_log_job}', dest, stat.S_IFREG | 0o644, [])
     dest.with_suffix('.manifest').write_text(''.join(records[k][0] + '\n' for k in sorted(records)))
     image = dest.with_suffix('.apfs')
     subprocess.run([sys.executable, APFS / 'mkapfs.py', '-z', '--plain', 'fw', '--plain', 'sdx55m',
