@@ -301,10 +301,18 @@ static void install_control_center(void)
 
 /* UIKitCore 20F66's publisher copies 0xf28 bytes. The cellular converter
  * reads these primary-line offsets for enable flags, strings, and strength. */
-enum { STATUS_BYTES = 0xf28, STATUS_SIGNAL_ENABLED = 4, STATUS_SERVICE_ENABLED = 6,
-    STATUS_DATA_ENABLED = 9, STATUS_SIGNAL_DBM = 0x1b0, STATUS_SIGNAL_BARS = 0x1b8,
-    STATUS_SERVICE = 0x1c0, STATUS_SERVICE_CROSSFADE = 0x288,
-    STATUS_SERVICE_TYPE = 0x818, STATUS_SERVICE_LENGTH = 100 };
+enum { STATUS_BYTES = 0xf28, 
+    STATUS_SIGNAL_ENABLED = 4, 
+    STATUS_SERVICE_ENABLED = 6,
+    STATUS_DATA_ENABLED = 9, 
+    STATUS_SIGNAL_DBM = 0x1b0, 
+    STATUS_SIGNAL_BARS = 0x1b8,
+    STATUS_SERVICE = 0x1c0, 
+    STATUS_SERVICE_CROSSFADE = 0x288,
+    STATUS_SERVICE_TYPE = 0x818, 
+    STATUS_DATA_NETWORK_TYPE = 0x830,
+    STATUS_DATA_NETWORK_WIFI = 5, 
+    STATUS_SERVICE_LENGTH = 100 };
 static void (*original_post)(id, SEL, const uint8_t *, int);
 static NSData *last_status;
 static struct umi_sdx55_radio_snapshot last_radio;
@@ -374,8 +382,12 @@ static void agg_update_data(id self, SEL cmd, int item, id data, BOOL primary, i
 {
     sb_aggregator = self;
     if (sdx55_sim_known_absent(read_cell_snapshot())) {
-        if (setter) ((void (^)(int))setter)(0);
-        [self _setItem:item enabled:NO];
+        if (orig_agg_data) orig_agg_data(self, cmd, item, data, primary, getter, setter);
+        int type = (primary && getter) ? ((int (^)(void))getter)() : 0;
+        if (!primary || type != STATUS_DATA_NETWORK_WIFI) {
+            if (setter) ((void (^)(int))setter)(0);
+            [self _setItem:item enabled:NO];
+        }
         return;
     }
     if (orig_agg_data) orig_agg_data(self, cmd, item, data, primary, getter, setter);
@@ -459,11 +471,12 @@ static void publish_radio(id server, SEL cmd, const uint8_t *status, int actions
 {
     if (sdx55_sim_known_absent(cell)) {
         uint8_t updated[STATUS_BYTES];
-        uint32_t zero = 0, no_sim_type = 1;
+        uint32_t zero = 0, no_sim_type = 1, data_type = 0;
         const char *no_sim = localized(@"No SIM", @"无SIM卡").UTF8String;
         memcpy(updated, status, sizeof(updated));
+        memcpy(&data_type, status + STATUS_DATA_NETWORK_TYPE, sizeof(data_type));
         updated[STATUS_SIGNAL_ENABLED] = 0;
-        updated[STATUS_DATA_ENABLED] = 0;
+        if (data_type != STATUS_DATA_NETWORK_WIFI) updated[STATUS_DATA_ENABLED] = 0;
         memcpy(updated + STATUS_SIGNAL_BARS, &zero, sizeof(zero));
         updated[STATUS_SERVICE_ENABLED] = 1;
         memcpy(updated + STATUS_SERVICE_TYPE, &no_sim_type, sizeof(no_sim_type));
